@@ -438,3 +438,83 @@ final class LogDuckUsageTests: XCTestCase {
         XCTAssertEqual(try allHits(transport).map { $0["screen"] as? String }, ["Home"])
     }
 }
+
+// MARK: - Batch size, 413 and Retry-After
+
+extension LogDuckUsageTests {
+    /// Ten dimensions of 256 three-byte characters: about 7.7 KB per hit, so
+    /// fifty of them are far past the server's 64 KiB body cap.
+    private var heavyDimensions: [String: String] {
+        Dictionary(uniqueKeysWithValues: (0..<10).map { ("dim\($0)", String(repeating: "€", count: 256)) })
+    }
+
+    func testCapsEachBatchByBytesAsWellAsCount() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport, dimensions: heavyDimensions)
+
+        usage.background()  // queue without flushing
+        await waitForRequests(transport, 1)
+        for index in 0..<50 { usage.screen("S\(index)") }
+        await usage.flushAndWait()
+
+        let sizes = transport.requests.dropFirst().map { $0.httpBody?.count ?? 0 }
+        XCTAssertGreaterThan(sizes.count, 1, "fifty heavy hits must not go in one request")
+        XCTAssertTrue(sizes.allSatisfy { $0 <= 65_536 }, "\(sizes)")
+        // Each request is as full as it can be: the next hit would not have fit.
+        XCTAssertTrue(sizes.dropLast().allSatisfy { $0 > 65_536 - 9_000 }, "\(sizes)")
+        XCTAssertEqual(try allHits(transport).dropFirst().count, 50)
+    }
+
+    func testA413SplitsTheBatchAndSendsTheHalves() async throws {
+        let logger = RecordingLogger()
+        let transport = FakeTransport([.status(413), .noContent()])
+        let usage = makeUsage(transport, logger: logger)
+
+        for index in 0..<4 { usage.screen("S\(index)") }
+        await usage.flushAndWait()
+
+        XCTAssertEqual(try transport.requests.map { try hits($0).count }, [4, 2, 2])
+        XCTAssertEqual(
+            try transport.requests.dropFirst().flatMap { try hits($0) }.map { $0["screen"] as? String },
+            ["S0", "S1", "S2", "S3"]
+        )
+        XCTAssertFalse(logger.messages.contains { $0.contains("not being recorded") })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queueFile.path))
+    }
+
+    func testAHitThatAloneGetsA413IsDroppedWithItsOwnWarning() async throws {
+        let logger = RecordingLogger()
+        let transport = FakeTransport([.status(413)])
+        let usage = makeUsage(transport, logger: logger)
+
+        usage.screen("Huge")
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 1)
+
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 1, "the hit should be gone")
+        XCTAssertTrue(logger.messages.contains { $0.contains("too large") }, "\(logger.messages)")
+        // The key is fine: saying hits are not being recorded would be wrong.
+        XCTAssertFalse(logger.messages.contains { $0.contains("not being recorded") })
+    }
+
+    func testA429KeepsTheHitsAndWaitsForRetryAfter() async throws {
+        let transport = FakeTransport([.status(429, headers: ["Retry-After": "10"]), .noContent()])
+        let usage = makeUsage(transport)
+
+        usage.screen("Home")
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 1)
+
+        // Inside the window: nothing is sent.
+        clock.advance(5)
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 1)
+
+        clock.advance(6)
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 2)
+        XCTAssertEqual(try hits(transport.requests[1]).map { $0["screen"] as? String }, ["Home"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queueFile.path))
+    }
+}

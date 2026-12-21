@@ -31,6 +31,9 @@ public final class LogDuckUsage: @unchecked Sendable {
 
     /// The server accepts at most this many hits per request.
     static let batchSize = 50
+    /// The server refuses a body over this many bytes with a 413. Fifty hits
+    /// with long dimension values can pass it, so a batch is capped by both.
+    static let maxBodyBytes = 64 * 1024
     /// Hits kept, in memory and on disk, before the oldest are dropped.
     static let queueLimit = 500
     /// A session ends after this long in the background.
@@ -90,6 +93,8 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// never overlap and never send a hit twice.
     private var flushChain: Task<Void, Never>?
     private var queueOnDisk = false
+    /// Set from a 429's Retry-After: no flush sends before then.
+    private var retryNotBefore: Date?
     private var warnedRejected = false
     private var stopped = false
     private var observers: [NSObjectProtocol] = []
@@ -373,20 +378,48 @@ public final class LogDuckUsage: @unchecked Sendable {
     private func drain(maxBatches: Int, attempts: Int, persistFirst: Bool) async {
         if persistFirst { persist() }
 
+        // The server said when to come back. Until then the hits wait, on disk
+        // if a flush already wrote them there.
+        let waitUntil: Date? = locked {
+            timer?.cancel()
+            timer = nil
+            unflushed = 0
+            return retryNotBefore
+        }
+        if let waitUntil, now() < waitUntil { return }
+
+        // Halved on each 413 and kept small for the rest of this drain.
+        var countLimit = Self.batchSize
         var requests = 0
         while requests < maxBatches {
-            let batch: [Hit] = locked {
+            let queued: [Hit] = locked {
                 timer?.cancel()
                 timer = nil
                 unflushed = 0
-                return Array(queue.prefix(Self.batchSize))
+                return Array(queue.prefix(countLimit))
             }
-            if batch.isEmpty { break }
+            if queued.isEmpty { break }
+
+            guard let encoded = encodeBatch(queued) else {
+                // Hits are strings and numbers, so this does not happen; if it
+                // ever did, resending would fail the same way forever.
+                remove(queued)
+                warn("could not encode \(queued.count) hits; dropped")
+                continue
+            }
+            let batch = encoded.hits
             requests += 1
 
-            switch await post(batch, attempts: attempts) {
+            switch await post(encoded.body, attempts: attempts) {
             case .delivered:
                 remove(batch)
+            case .tooLarge where batch.count > 1:
+                // The byte cap should prevent this; if the server's limit is
+                // ever lower than ours, split and send each half.
+                countLimit = max(1, batch.count / 2)
+            case .tooLarge:
+                remove(batch)
+                warn("a hit was too large for the server (413) and was dropped")
             case let .rejected(status):
                 remove(batch)
                 let first: Bool = locked {
@@ -396,7 +429,11 @@ public final class LogDuckUsage: @unchecked Sendable {
                 if first {
                     warn("the server answered \(status); hits from this app are not being recorded")
                 }
-            case .failed:
+            case let .failed(retryAfter):
+                if let retryAfter {
+                    let until = now().addingTimeInterval(retryAfter)
+                    locked { retryNotBefore = until }
+                }
                 // Kept for the next flush, and on disk in case there is none.
                 persist()
                 return
@@ -406,25 +443,48 @@ public final class LogDuckUsage: @unchecked Sendable {
         if locked({ queueOnDisk }) { persist() }
     }
 
-    private enum PostResult {
-        case delivered
-        case rejected(status: Int)
-        case failed
+    /// The longest run of `hits`, from the front, whose request body fits
+    /// under ``maxBodyBytes``, and that body. At least one hit, even if it is
+    /// alone too large: the server's 413 then says so, and it is dropped.
+    private func encodeBatch(_ hits: [Hit]) -> (hits: [Hit], body: Data)? {
+        guard let envelope = try? compactJSON(Body(key: key, hits: [])) else { return nil }
+        var size = envelope.count
+        var count = 0
+        for hit in hits {
+            guard let hitSize = try? compactJSON(hit).count else { return nil }
+            let added = hitSize + (count > 0 ? 1 : 0)  // the comma between hits
+            if count > 0, size + added > Self.maxBodyBytes { break }
+            size += added
+            count += 1
+        }
+
+        var batch = Array(hits.prefix(count))
+        while true {
+            guard let body = try? compactJSON(Body(key: key, hits: batch)) else { return nil }
+            // The sum above is exact; this only guards it.
+            if body.count <= Self.maxBodyBytes || batch.count == 1 { return (batch, body) }
+            batch.removeLast()
+        }
     }
 
-    private func post(_ batch: [Hit], attempts: Int) async -> PostResult {
+    private enum PostResult {
+        case delivered
+        /// 413: the body was over the server's cap.
+        case tooLarge
+        /// Any other 4xx but a 429: it will fail identically next time.
+        case rejected(status: Int)
+        /// 5xx, 429 or no response: worth sending again.
+        case failed(retryAfter: TimeInterval?)
+    }
+
+    private func post(_ body: Data, attempts: Int) async -> PostResult {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         // text/plain keeps the request "simple" for browsers; the server reads
         // the same body from every SDK.
         request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
         request.setValue("LogDuck-Swift/\(logDuckSDKVersion)", forHTTPHeaderField: "User-Agent")
-        do {
-            request.httpBody = try JSONEncoder().encode(Body(key: key, hits: batch))
-        } catch {
-            warn("could not encode \(batch.count) hits; dropped")
-            return .rejected(status: 0)
-        }
+        request.httpBody = body
 
         let outcome: RequestOutcome
         do {
@@ -439,18 +499,19 @@ public final class LogDuckUsage: @unchecked Sendable {
             )
         } catch {
             // Cancelled: nothing was confirmed, so the hits stay queued.
-            return .failed
+            return .failed(retryAfter: nil)
         }
 
         switch outcome {
         case .succeeded:
+            locked { retryNotBefore = nil }
             return .delivered
         case let .failed(error, _):
-            // Any 4xx but a 429 will fail identically next time.
-            if let status = error.status, (400..<500).contains(status), status != 429 {
-                return .rejected(status: status)
-            }
-            return .failed
+            guard let status = error.status else { return .failed(retryAfter: nil) }
+            if status == 413 { return .tooLarge }
+            if status == 429 { return .failed(retryAfter: error.retryAfter) }
+            if (400..<500).contains(status) { return .rejected(status: status) }
+            return .failed(retryAfter: nil)
         }
     }
 
