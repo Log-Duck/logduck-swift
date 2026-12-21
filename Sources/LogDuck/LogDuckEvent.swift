@@ -4,6 +4,9 @@ import Foundation
 public struct LogDuckEvent: Sendable {
     /// What happened, e.g. `user.signup` (required, max 100 characters).
     ///
+    /// Every length limit on an event counts UTF-16 code units, as the server
+    /// does: most emoji count as two, and some as more.
+    ///
     /// The server lowercases this and requires it to match
     /// `^[a-z][a-z0-9_.]*$` — letters, digits, underscores and dots, starting
     /// with a letter. A hyphen is rejected with a 400.
@@ -12,7 +15,6 @@ public struct LogDuckEvent: Sendable {
     /// The resource the event is about, e.g. a user or order id (max 500).
     public var subject: String?
 
-    /// Groups related events within a session (max 256).
     /// Groups related events within a session (max 256).
     ///
     /// Sent as `sessionid`: a CloudEvents extension attribute name must be

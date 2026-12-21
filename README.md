@@ -3,7 +3,9 @@
 Official Swift SDK for [LogDuck](https://logduck.com) — send events from your
 app and get notified about the ones that matter.
 
-iOS 13+, macOS 10.15+, tvOS 13+, watchOS 6+ and Linux. No dependencies.
+iOS 13+, iPadOS, Mac Catalyst, macOS 10.15+, tvOS 13+, watchOS 6+, visionOS 1+
+and Linux. Swift 5.9 or later; CI tests Swift 6.0 and the newest release. No
+dependencies.
 
 ## Installation
 
@@ -64,7 +66,7 @@ let logduck = LogDuckClient(
         throwOnError: false,                    // optional, default false — true throws instead of returning nil
         retryEnabled: true,                     // optional, default true  — retry once on 5xx, network errors and 429
         maxRetryDelay: 10,                      // optional, default 10    — never block your caller longer, seconds
-        timeout: 30,                            // optional, default 30    — per-request timeout, seconds
+        timeout: 30,                            // optional, default 30    — longest one attempt may take, seconds
         baseURL: URL(string: "https://api.logduck.com")!  // optional — only for a self-hosted deployment
     )
     // transport: URLSessionTransport(),        // optional — swap the HTTP layer, mainly for tests
@@ -78,11 +80,14 @@ try await logduck.send(
         sessionId: "sess_8f21c",                // optional — groups related events, max 256 chars
         message: "Order placed on the Pro plan", // optional — the push notification body, max 500 chars
         time: Date(),                           // optional — defaults to when the server received it
-        data: ["total": 4999, "currency": "NOK"], // optional — see JSONValue below
+        data: ["total": 4999, "currency": "NOK"], // optional — see JSONValue below, max 56 KiB as JSON
         emoji: "🛒"                              // optional — shown next to the event, max 10 chars
     )
 )
 ```
+
+Lengths count UTF-16 code units, as the server does: most emoji count as two.
+An event that breaks a limit is refused before it is sent.
 
 One client is enough for a process. It is `Sendable`, so it can be held in a
 `let` and used from any actor.
@@ -157,7 +162,22 @@ do {
 }
 ```
 
-`LogDuckError` carries `message`, `status`, `body` and `retryAfter`.
+`LogDuckError` carries `message`, `status`, `code` (the server's `error.code`),
+`body` and `retryAfter`. `message` is the server's own when it sent one.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | The event broke a rule; `message` names it |
+| 401 | `AUTHENTICATION_ERROR` | API key missing, invalid, expired or revoked |
+| 403 | `AUTHORIZATION_ERROR` | Project or environment archived, or the key does not allow this origin |
+| 413 | `PAYLOAD_TOO_LARGE` | Request body over 64 KiB |
+| 429 | `RATE_LIMIT_ERROR` | Too many requests this minute; see below |
+| 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached. Never retried; `retryAfter` is the time to the reset, or `nil` if the server did not say |
+| none | `nil` | No response: network failure or timeout |
+| 400 | `nil` | Refused by the SDK before sending; `message` names the rule |
+
+Cancelling the task that called `send` throws `CancellationError`, whatever
+`throwOnError` says.
 
 ## Retries and rate limits
 
@@ -177,6 +197,7 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 |---|---|
 | 5xx, network failure, timeout | retried once after 1 second |
 | 429 | retried once after the server's `Retry-After`, but only if that fits inside `maxRetryDelay` |
+| 429 `EVENT_CAP_EXCEEDED` | never retried — only the next billing cycle clears it |
 | Any other 4xx | never retried — it will fail identically the second time |
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
@@ -193,7 +214,9 @@ can never claim an origin that is not its own:
 
 | Field | |
 |---|---|
-| `requestip`, `requestagent` | The address and User-Agent the request came from |
+| `requestip`, `requestagent` | The address and User-Agent the request came from. Not stored for a client key |
+| `requestdevice`, `requestbrowser`, `requestuaversion` | Client keys only, in place of the two above: device class and browser family read from the User-Agent, and the version of the rules that read them |
+| `sourcetype` | `client` or `server`, once the key has been marked as one |
 | `requestcountry`, `requestcontinent` | ISO 3166-1 alpha-2, and one of `AF`/`AN`/`AS`/`EU`/`NA`/`OC`/`SA` |
 | `requestregion` | First-level subdivision — state, province or region — by name |
 | `requestcity`, `requestcityid` | City name, and its GeoNames id, which tells Portland, Oregon from Portland, Maine |
@@ -230,10 +253,10 @@ without an origin** switched on: an app sends no `Origin`, so without that
 switch every hit is refused. A server key is refused too — the key ships inside
 your app.
 
-On iOS and tvOS the lifecycle is recorded for you: `app.install` the first time
-the app ever runs, `app.open` once per launch, and `app.background` /
-`app.foreground` as the app leaves and returns. On macOS and watchOS call
-`open()`, `foreground()` and `background()` yourself.
+On iOS, iPadOS, Mac Catalyst, tvOS and visionOS the lifecycle is recorded for
+you: `app.install` the first time the app ever runs, `app.open` once per launch,
+and `app.background` / `app.foreground` as the app leaves and returns. On macOS,
+watchOS and Linux call `open()`, `foreground()` and `background()` yourself.
 
 | Method | |
 |---|---|
@@ -253,11 +276,23 @@ keeps one flag recording that the app has been installed, and unsent hits in
 the caches directory. Those hits hold the install ID and user ID until they are
 sent; `consent(false)` strips the install ID from them.
 
-Hits are batched: sent a second after the first hit queues, at 50, and at once when the
-app goes to the background — one request, with no timers running until it
-returns. A hit that cannot be sent (offline, a 5xx) stays queued, on disk, for
-the next flush; up to 500 are kept. A 4xx drops the batch and warns once, so a
+Hits are batched: sent a second after the first hit queues, at 50, and at once
+when the app goes to the background — one request, inside a background task
+where UIKit has one, with no timers running until it returns. A request holds
+at most 50 hits and 64 KiB. A hit that cannot be sent (offline, a 5xx, a 429)
+stays queued, on disk, for the next flush, which waits out any `Retry-After`;
+up to 500 are kept. A 413 splits the batch; a single hit too large on its own is
+dropped with a warning. Any other 4xx drops the batch and warns once, so a
 wrong key is visible in your logs rather than silently counted as nothing.
+
+### Privacy manifest
+
+The package ships `PrivacyInfo.xcprivacy`, which Xcode merges into your app's
+privacy report. It declares `UserDefaults` access (reason `CA92.1`), no
+tracking, and what `LogDuckUsage` collects for analytics: product interaction,
+a user ID (`identify`), a device ID (the install ID, after `consent(true)`) and
+coarse location (derived by the server from the address). Your App Store
+privacy label must still cover what you send yourself, such as event `data`.
 
 ## Using the API without the SDK
 

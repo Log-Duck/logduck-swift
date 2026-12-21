@@ -20,9 +20,10 @@ import Foundation
 /// alert. Hits are batched and sent in the background; a hit that cannot be
 /// sent is kept on disk and sent with the next flush.
 ///
-/// On iOS and tvOS `app.install` (once ever), `app.open` (once per process),
-/// `app.foreground` and `app.background` are recorded for you. Elsewhere, call
-/// ``open()``, ``foreground()`` and ``background()`` yourself.
+/// Where UIKit is available — iOS, iPadOS, Mac Catalyst, tvOS and visionOS —
+/// `app.install` (once ever), `app.open` (once per process), `app.foreground`
+/// and `app.background` are recorded for you. On macOS, watchOS and Linux,
+/// call ``open()``, ``foreground()`` and ``background()`` yourself.
 ///
 /// Every method is safe to call from any thread and returns at once. Create one
 /// tracker per process and keep it for the life of the app.
@@ -196,7 +197,8 @@ public final class LogDuckUsage: @unchecked Sendable {
     }
 
     /// Records `app.open`, preceded by `app.install` the first time this app
-    /// ever runs. Recorded for you on iOS and tvOS; a second call is ignored.
+    /// ever runs. Recorded for you where UIKit is available; a second call is
+    /// ignored.
     public func open() {
         let firstOpen: Bool = locked {
             if opened { return false }
@@ -212,7 +214,7 @@ public final class LogDuckUsage: @unchecked Sendable {
     }
 
     /// Records `app.foreground`. After 30 minutes in the background a new
-    /// session begins. Recorded for you on iOS and tvOS.
+    /// session begins. Recorded for you where UIKit is available.
     public func foreground() {
         locked {
             if let since = backgroundedAt, now().timeIntervalSince(since) >= Self.sessionTimeout {
