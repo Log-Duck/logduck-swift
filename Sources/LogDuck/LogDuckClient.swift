@@ -77,8 +77,13 @@ public final class LogDuckClient: Sendable {
     /// Sends one event.
     ///
     /// Returns the created event, or `nil` when the send failed and
-    /// ``LogDuckOptions/throwOnError`` is off (the default). Throws only when
-    /// that option is on.
+    /// ``LogDuckOptions/throwOnError`` is off (the default). Throws a
+    /// ``LogDuckError`` only when that option is on.
+    ///
+    /// Cancelling the calling task is the exception: it stops the request in
+    /// flight or the wait before a retry, and `send` throws `CancellationError`
+    /// whatever `throwOnError` says — cancellation is the caller's own
+    /// decision, not a failure to hide from it.
     @discardableResult
     public func send(_ event: LogDuckEvent) async throws -> LogDuckResponse? {
         if let problem = validate(event) {
@@ -105,7 +110,7 @@ public final class LogDuckClient: Sendable {
             return try fail(LogDuckError(problem, status: 400), "validation failed: \(problem)")
         }
 
-        let outcome = await performWithRetry(
+        let outcome = try await performWithRetry(
             request,
             transport: transport,
             maxAttempts: options.retryEnabled ? 2 : 1,
@@ -241,14 +246,19 @@ enum RequestOutcome {
 ///
 /// Shared by the events client and the usage tracker so the two cannot drift
 /// on what counts as retryable. The request is sent unchanged on a retry.
+///
+/// Throws only `CancellationError`, when the calling task is cancelled: that
+/// is the caller's decision, so it is neither retried nor reported as a
+/// network failure.
 func performWithRetry(
     _ request: URLRequest,
     transport: LogDuckTransport,
     maxAttempts: Int,
     maxRetryDelay: TimeInterval,
     logger: LogDuckLogger
-) async -> RequestOutcome {
+) async throws -> RequestOutcome {
     for attempt in 1...maxAttempts {
+        try Task.checkCancellation()
         let decision: RetryDecision
         var payload = Data()
 
@@ -264,6 +274,9 @@ func performWithRetry(
                 maxRetryDelay: maxRetryDelay
             )
         } catch {
+            // The transport's own error for a cancelled request is usually a
+            // URLError(.cancelled); the task's state is what says whose it was.
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
             decision = RetryPolicy.decideTransportFailure(
                 error: error,
                 attempt: attempt,
@@ -277,9 +290,7 @@ func performWithRetry(
 
         case let .retry(delay, reason):
             logger.warn(reason)
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            }
+            if delay > 0 { try await sleep(seconds: delay) }
             continue
 
         case let .fail(error, warning):
@@ -289,6 +300,14 @@ func performWithRetry(
 
     // Unreachable: the last attempt always succeeds or fails.
     return .failed(LogDuckError("No attempt was made"), warning: "request failed")
+}
+
+/// `Task.sleep`, clamped: `UInt64(_:)` traps on a value it cannot hold, and
+/// the delay can come from a server header and a caller's `maxRetryDelay`.
+/// Throws `CancellationError` when the task is cancelled.
+func sleep(seconds: TimeInterval) async throws {
+    let clamped = min(max(seconds.isNaN ? 0 : seconds, 0), 24 * 60 * 60)
+    try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
 }
 
 private func retryAfterHeader(from response: HTTPURLResponse) -> String? {
@@ -321,23 +340,58 @@ public struct URLSessionTransport: LogDuckTransport {
         self.session = session
     }
 
+    /// Cancelling the calling task cancels the request.
     public func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            let task = session.dataTask(with: request) { data, response, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
+        let handle = CancellableTask()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse else {
+                        continuation.resume(
+                            throwing: LogDuckError("Response was not HTTP")
+                        )
+                        return
+                    }
+                    continuation.resume(returning: (data ?? Data(), http))
                 }
-                guard let http = response as? HTTPURLResponse else {
-                    continuation.resume(
-                        throwing: LogDuckError("Response was not HTTP")
-                    )
-                    return
-                }
-                continuation.resume(returning: (data ?? Data(), http))
+                handle.attach(task)
+                task.resume()
             }
-            task.resume()
+        } onCancel: {
+            handle.cancel()
         }
+    }
+}
+
+/// The data task, held where the cancellation handler can reach it.
+///
+/// The handler can run before the task exists — the caller may already be
+/// cancelled — so a cancel that arrives first is remembered and applied on
+/// attach. A cancelled task still calls its completion handler, with
+/// `URLError(.cancelled)`, so the continuation is always resumed.
+private final class CancellableTask: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    private var cancelled = false
+
+    func attach(_ task: URLSessionTask) {
+        lock.lock()
+        let cancelNow = cancelled
+        if !cancelNow { self.task = task }
+        lock.unlock()
+        if cancelNow { task.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
     }
 }
 

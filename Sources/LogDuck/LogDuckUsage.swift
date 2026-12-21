@@ -339,8 +339,12 @@ public final class LogDuckUsage: @unchecked Sendable {
         guard timer == nil else { return }
         let nanoseconds = UInt64(flushInterval * 1_000_000_000)
         timer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: nanoseconds)
-            guard !Task.isCancelled, let self else { return }
+            do {
+                try await Task.sleep(nanoseconds: nanoseconds)
+            } catch {
+                return  // Cancelled: a flush already ran, or the tracker stopped.
+            }
+            guard let self else { return }
             await self.flushAndWait()
         }
     }
@@ -422,15 +426,21 @@ public final class LogDuckUsage: @unchecked Sendable {
             return .rejected(status: 0)
         }
 
-        let outcome = await performWithRetry(
-            request,
-            transport: transport,
-            maxAttempts: max(1, attempts),
-            // A usage flush never waits out a rate-limit window; the hits stay
-            // queued for the next one instead.
-            maxRetryDelay: 0,
-            logger: logger
-        )
+        let outcome: RequestOutcome
+        do {
+            outcome = try await performWithRetry(
+                request,
+                transport: transport,
+                maxAttempts: max(1, attempts),
+                // A usage flush never waits out a rate-limit window; the hits
+                // stay queued for the next one instead.
+                maxRetryDelay: 0,
+                logger: logger
+            )
+        } catch {
+            // Cancelled: nothing was confirmed, so the hits stay queued.
+            return .failed
+        }
 
         switch outcome {
         case .succeeded:
