@@ -312,6 +312,53 @@ final class LogDuckClientTests: XCTestCase {
         XCTAssertFalse(client.validateConfiguration())
     }
 
+    /// The server refuses `data` over 57,344 bytes of compact UTF-8 JSON.
+    func testRefusesDataOverTheServerByteLimitWithoutSending() async throws {
+        // {"k":"…"} is 8 bytes of structure around the value.
+        let fits: [String: JSONValue] = ["k": .string(String(repeating: "a", count: 57_344 - 8))]
+        let tooBig: [String: JSONValue] = ["k": .string(String(repeating: "a", count: 57_344 - 7))]
+        // Measured in UTF-8 bytes: 3 per character here, not 1.
+        let wide: [String: JSONValue] = ["k": .string(String(repeating: "€", count: 20_000))]
+        // A slash must count as one byte, as JSON.stringify writes it, not two.
+        let slashes: [String: JSONValue] = ["k": .string(String(repeating: "/", count: 57_344 - 8))]
+
+        for (data, sent) in [(fits, true), (tooBig, false), (wide, false), (slashes, true)] {
+            let transport = FakeTransport([.ok()])
+            let response = try await makeClient(transport).send(LogDuckEvent(type: "ok", data: data))
+            XCTAssertEqual(response != nil, sent)
+            XCTAssertEqual(transport.callCount, sent ? 1 : 0)
+        }
+    }
+
+    func testOversizedDataThrowsAValidationErrorWhenAskedTo() async {
+        let data: [String: JSONValue] = ["k": .string(String(repeating: "a", count: 60_000))]
+        do {
+            _ = try await makeClient(FakeTransport([.ok()]), throwOnError: true)
+                .send(LogDuckEvent(type: "ok", data: data))
+            XCTFail("expected a LogDuckError")
+        } catch let error as LogDuckError {
+            XCTAssertEqual(error.status, 400)
+        } catch {
+            XCTFail("expected a LogDuckError, got \(error)")
+        }
+    }
+
+    /// JSON has no NaN. With throwOnError off, that must not escape as an
+    /// exception.
+    func testANonFiniteNumberFailsQuietlyByDefault() async throws {
+        let transport = FakeTransport([.ok()])
+        let response = try await makeClient(transport).send(
+            LogDuckEvent(type: "ok", data: ["ratio": .double(.nan)])
+        )
+        XCTAssertNil(response)
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    func testADuplicateKeyInADictionaryLiteralKeepsTheLastValue() {
+        let value: JSONValue = ["a": 1, "a": 2]
+        XCTAssertEqual(value, .object(["a": 2]))
+    }
+
     func testFlagsAnAPIKeyWithoutTheLdPrefix() {
         let client = LogDuckClient(
             options: LogDuckOptions(apiKey: "oops", source: "s"),

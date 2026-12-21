@@ -28,7 +28,8 @@ public struct LogDuckEvent: Sendable {
     /// When it happened. Defaults to server time if unset.
     public var time: Date?
 
-    /// Arbitrary JSON payload.
+    /// Arbitrary JSON payload, at most 56 KiB (57,344 bytes) as compact UTF-8
+    /// JSON. A larger one is refused before it is sent.
     public var data: [String: JSONValue]?
 
     /// Shown alongside the event in the dashboard (max 10 characters).
@@ -105,8 +106,10 @@ extension JSONValue: ExpressibleByArrayLiteral {
 }
 
 extension JSONValue: ExpressibleByDictionaryLiteral {
+    /// A key written twice keeps its last value, as in a JSON object, rather
+    /// than trapping: a logging SDK must not crash the app over a typo.
     public init(dictionaryLiteral elements: (String, JSONValue)...) {
-        self = .object(Dictionary(uniqueKeysWithValues: elements))
+        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
     }
 }
 

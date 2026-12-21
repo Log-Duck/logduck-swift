@@ -86,15 +86,23 @@ public final class LogDuckClient: Sendable {
         }
 
         let request: URLRequest
+        let dataBytes: Int
         do {
+            dataBytes = try event.data.map { try compactJSON($0).count } ?? 0
             // One key for the whole call, reused across retries: that is what
             // makes a retry safe, since the server deduplicates on it.
             request = try buildRequest(for: event, idempotencyKey: Self.idempotencyKey())
         } catch {
+            // A non-finite Double is the usual cause: JSON has no NaN.
             return try fail(
                 LogDuckError("Failed to encode event: \(error)"),
                 "event failed: could not encode payload"
             )
+        }
+
+        if dataBytes > Limits.dataBytes {
+            let problem = "data is \(dataBytes) bytes as JSON; the limit is \(Limits.dataBytes)"
+            return try fail(LogDuckError(problem, status: 400), "validation failed: \(problem)")
         }
 
         let outcome = await performWithRetry(
@@ -126,6 +134,9 @@ public final class LogDuckClient: Sendable {
         static let sessionId = 256
         static let message = 500
         static let emoji = 10
+        /// Bytes, not code units: the server measures `data` as compact UTF-8
+        /// JSON. 56 KiB of the 64 KiB body cap, leaving room for the rest.
+        static let dataBytes = 56 * 1024
     }
 
     private func validate(_ event: LogDuckEvent) -> String? {
@@ -160,7 +171,7 @@ public final class LogDuckClient: Sendable {
         request.setValue(options.apiKey, forHTTPHeaderField: "X-API-Key")
         request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         request.setValue("LogDuck-Swift/\(logDuckSDKVersion)", forHTTPHeaderField: "User-Agent")
-        request.httpBody = try JSONEncoder().encode(Payload(event: event, source: options.source))
+        request.httpBody = try compactJSON(Payload(event: event, source: options.source))
         return request
     }
 
@@ -328,6 +339,15 @@ public struct URLSessionTransport: LogDuckTransport {
             task.resume()
         }
     }
+}
+
+/// JSON as the server's `JSON.stringify` writes it: no whitespace, and `/` left
+/// unescaped (Foundation writes `\/` by default), so a byte count here matches
+/// the one the server's limits are measured in.
+func compactJSON<T: Encodable>(_ value: T) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.withoutEscapingSlashes]
+    return try encoder.encode(value)
 }
 
 /// Built per call rather than cached in a global.
