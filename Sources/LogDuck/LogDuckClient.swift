@@ -328,14 +328,20 @@ private func retryAfterHeader(from response: HTTPURLResponse) -> String? {
 /// Built on `dataTask` rather than `URLSession.data(for:)` because the latter
 /// needs iOS 15 / macOS 12, and this package supports iOS 13.
 public struct URLSessionTransport: LogDuckTransport {
-    private let session: URLSession
+    let session: URLSession
 
+    /// `timeout` bounds each request twice: as the longest silence between
+    /// packets (`timeoutIntervalForRequest`) and as the longest the whole
+    /// request may take (`timeoutIntervalForResource`). The first alone let a
+    /// response that trickled in run far past it.
     public init(timeout: TimeInterval = 30) {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
         self.session = URLSession(configuration: configuration)
     }
 
+    /// Uses `session` as it is, timeouts included.
     public init(session: URLSession) {
         self.session = session
     }

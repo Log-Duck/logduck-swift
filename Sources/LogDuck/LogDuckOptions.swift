@@ -29,7 +29,11 @@ public struct LogDuckOptions: Sendable {
     /// the application can queue the event instead of losing it.
     public var maxRetryDelay: TimeInterval
 
-    /// Request timeout.
+    /// The longest one attempt may take, start to finish, in seconds.
+    ///
+    /// With the single retry, `send` can take about twice this plus a second.
+    /// Applies to the default transport; one passed to the client brings its
+    /// own timeouts.
     public var timeout: TimeInterval
 
     /// API base URL. Override only for a self-hosted deployment or in tests.

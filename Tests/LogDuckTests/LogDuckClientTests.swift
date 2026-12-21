@@ -504,4 +504,12 @@ final class LogDuckClientTests: XCTestCase {
             XCTFail("expected a LogDuckError, got \(error)")
         }
     }
+
+    /// timeoutIntervalForRequest alone is an idle timeout: a response that
+    /// keeps trickling in never trips it.
+    func testTheDefaultTransportTimeoutBoundsTheWholeRequest() {
+        let configuration = URLSessionTransport(timeout: 7).session.configuration
+        XCTAssertEqual(configuration.timeoutIntervalForRequest, 7)
+        XCTAssertEqual(configuration.timeoutIntervalForResource, 7)
+    }
 }
