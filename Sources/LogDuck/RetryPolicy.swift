@@ -19,7 +19,7 @@ enum RetryDecision: Equatable {
         case let (.retry(l, _), .retry(r, _)):
             return l == r
         case let (.fail(l, _), .fail(r, _)):
-            return l.status == r.status && l.retryAfter == r.retryAfter
+            return l.status == r.status && l.retryAfter == r.retryAfter && l.code == r.code
         default:
             return false
         }
@@ -48,6 +48,28 @@ enum RetryPolicy {
             return .succeed
         }
 
+        let server = ServerErrorBody(body)
+
+        // The monthly cap clears only when the billing cycle does, so neither
+        // retrying nor waiting can help. Retry-After, when sent, is the time to
+        // the reset: surfaced as-is, never replaced by the rate-limit fallback,
+        // because a guessed minute would have the caller retry into the same
+        // refusal.
+        if status == 429, server.code == eventCapCode {
+            var message = "Monthly event cap reached for this project"
+            if let resetsAt = server.resetsAt { message += "; resets at \(resetsAt)" }
+            return .fail(
+                error: LogDuckError(
+                    message,
+                    status: status,
+                    body: body,
+                    retryAfter: retryAfterIfPresent(retryAfterHeader),
+                    code: server.code
+                ),
+                warning: "event dropped: \(message.prefix(1).lowercased())\(message.dropFirst())"
+            )
+        }
+
         // 429 is the one 4xx worth retrying: the server tells us when its
         // window resets, and the unchanged Idempotency-Key makes it safe.
         if status == 429 {
@@ -67,7 +89,8 @@ enum RetryPolicy {
                     "Rate limit exceeded. Retry after \(Int(retryAfter))s.",
                     status: status,
                     body: body,
-                    retryAfter: retryAfter
+                    retryAfter: retryAfter,
+                    code: server.code
                 ),
                 warning: "event dropped: rate limit exceeded, retry after \(Int(retryAfter))s"
             )
@@ -75,9 +98,9 @@ enum RetryPolicy {
 
         // Any other 4xx is our fault and will fail identically next time.
         if (400..<500).contains(status) {
-            let message = clientErrorMessage(status)
+            let message = server.message ?? clientErrorMessage(status)
             return .fail(
-                error: LogDuckError(message, status: status, body: body),
+                error: LogDuckError(message, status: status, body: body, code: server.code),
                 warning: "event failed: \(message)"
             )
         }
@@ -89,12 +112,10 @@ enum RetryPolicy {
             )
         }
 
+        var message = "Request failed with status \(status) after \(maxAttempts) attempts"
+        if let detail = server.message { message += ": \(detail)" }
         return .fail(
-            error: LogDuckError(
-                "Request failed with status \(status) after \(maxAttempts) attempts",
-                status: status,
-                body: body
-            ),
+            error: LogDuckError(message, status: status, body: body, code: server.code),
             warning: "event failed after \(maxAttempts) attempts"
         )
     }
@@ -126,11 +147,16 @@ enum RetryPolicy {
     /// form as unparseable would fall back to a full minute and delay events
     /// that were only seconds from being sendable.
     static func parseRetryAfter(_ header: String?, now: Date = Date()) -> TimeInterval {
+        retryAfterIfPresent(header, now: now) ?? retryAfterFallback
+    }
+
+    /// Seconds to wait, or `nil` when the header is absent or unreadable.
+    static func retryAfterIfPresent(_ header: String?, now: Date = Date()) -> TimeInterval? {
         guard let header = header?.trimmingCharacters(in: .whitespaces), !header.isEmpty else {
-            return retryAfterFallback
+            return nil
         }
 
-        if let seconds = TimeInterval(header) {
+        if let seconds = TimeInterval(header), seconds.isFinite {
             return max(0, seconds)
         }
 
@@ -138,16 +164,44 @@ enum RetryPolicy {
             return max(0, date.timeIntervalSince(now))
         }
 
-        return retryAfterFallback
+        return nil
     }
 
+    /// `error.code` the server sends when the project's monthly cap is spent.
+    static let eventCapCode = "EVENT_CAP_EXCEEDED"
+
+    /// Used only when the response carries no `error.message` of its own.
     private static func clientErrorMessage(_ status: Int) -> String {
         switch status {
         case 400: return "Validation error"
-        case 401: return "Invalid API key"
-        case 403: return "API key expired or unauthorized"
+        case 401: return "API key missing, invalid, expired or revoked"
+        case 403: return "Refused: the project or environment is archived, or this key does not allow this origin"
+        case 413: return "Payload too large"
         default: return "Request failed with status \(status)"
         }
+    }
+}
+
+/// The server's error body, `{"error": {"code", "message", "details"}}`.
+///
+/// Every field is optional: a proxy or load balancer in front of the API can
+/// answer with HTML or nothing at all, and that must read as "no detail", not
+/// as a failure of its own.
+struct ServerErrorBody {
+    var code: String?
+    var message: String?
+    var resetsAt: String?
+
+    init(_ body: String) {
+        guard
+            let data = body.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let error = root["error"] as? [String: Any]
+        else { return }
+
+        code = (error["code"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        message = (error["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        resetsAt = (error["details"] as? [String: Any])?["resetsAt"] as? String
     }
 }
 

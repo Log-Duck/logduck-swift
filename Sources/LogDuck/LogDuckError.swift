@@ -18,18 +18,29 @@ public struct LogDuckError: Error, Sendable {
     /// Present so the application can queue the event and send it later rather
     /// than drop it — the client itself refuses to block for a full rate-limit
     /// window.
+    ///
+    /// For `EVENT_CAP_EXCEEDED` it is the time until the billing cycle resets,
+    /// and `nil` when the server did not say. Both are lower bounds.
     public let retryAfter: TimeInterval?
+
+    /// The server's `error.code`, e.g. `VALIDATION_ERROR`, `RATE_LIMIT_ERROR`,
+    /// `EVENT_CAP_EXCEEDED` or `PAYLOAD_TOO_LARGE`. `nil` when the request got
+    /// no response, the response carried no code, or the client refused the
+    /// event itself.
+    public let code: String?
 
     public init(
         _ message: String,
         status: Int? = nil,
         body: String? = nil,
-        retryAfter: TimeInterval? = nil
+        retryAfter: TimeInterval? = nil,
+        code: String? = nil
     ) {
         self.message = message
         self.status = status
         self.body = body
         self.retryAfter = retryAfter
+        self.code = code
     }
 }
 
@@ -41,6 +52,7 @@ extension LogDuckError: CustomStringConvertible {
     public var description: String {
         var parts = ["LogDuckError: \(message)"]
         if let status { parts.append("status: \(status)") }
+        if let code { parts.append("code: \(code)") }
         if let retryAfter { parts.append("retryAfter: \(retryAfter)s") }
         return parts.joined(separator: ", ")
     }

@@ -437,4 +437,24 @@ final class LogDuckClientTests: XCTestCase {
             XCTFail("expected a LogDuckError, got \(error)")
         }
     }
+
+    func testTheMonthlyCapIsNeverRetriedOrWaitedFor() async {
+        let body = #"{"error":{"code":"EVENT_CAP_EXCEEDED","message":"cap","details":{"resetsAt":"2027-01-01T00:00:00.000Z"}}}"#
+        let transport = FakeTransport([
+            FakeTransport.Reply(status: 429, body: body, headers: ["Retry-After": "0"], error: nil), .ok(),
+        ])
+        let client = makeClient(transport, throwOnError: true, maxRetryDelay: 10)
+
+        do {
+            _ = try await client.send(LogDuckEvent(type: "user.signup"))
+            XCTFail("expected a LogDuckError")
+        } catch let error as LogDuckError {
+            XCTAssertEqual(error.code, "EVENT_CAP_EXCEEDED")
+            XCTAssertEqual(error.retryAfter, 0)
+            XCTAssertTrue(error.message.contains("resets at 2027-01-01T00:00:00.000Z"), error.message)
+            XCTAssertEqual(transport.callCount, 1)
+        } catch {
+            XCTFail("expected a LogDuckError, got \(error)")
+        }
+    }
 }
