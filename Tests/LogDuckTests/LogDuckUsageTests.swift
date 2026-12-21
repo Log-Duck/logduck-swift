@@ -518,3 +518,72 @@ extension LogDuckUsageTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: queueFile.path))
     }
 }
+
+// MARK: - Background time
+
+/// Records when it was begun and ended, measured in requests sent so far.
+final class RecordingBackgroundTime: BackgroundTime, @unchecked Sendable {
+    private let lock = NSLock()
+    private let transport: FakeTransport
+    private var recorded: [String] = []
+
+    init(_ transport: FakeTransport) { self.transport = transport }
+
+    var events: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    private func append(_ event: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        recorded.append(event)
+    }
+
+    func begin(name: String) async -> @Sendable () async -> Void {
+        append("begin after \(transport.callCount) requests")
+        return { self.append("end after \(self.transport.callCount) requests") }
+    }
+}
+
+extension LogDuckUsageTests {
+    func testTheBackgroundFlushRunsInsideBackgroundTime() async throws {
+        let transport = FakeTransport([.noContent()])
+        let backgroundTime = RecordingBackgroundTime(transport)
+        let clock = self.clock
+        let usage = LogDuckUsage(
+            key: "ld_client_key",
+            baseURL: LogDuckOptions.defaultBaseURL,
+            dimensions: [:],
+            transport: transport,
+            logger: SilentLogger(),
+            defaults: defaults,
+            queueFile: queueFile,
+            flushInterval: 600,
+            automaticLifecycle: false,
+            now: { clock.now },
+            backgroundTime: backgroundTime
+        )
+
+        usage.screen("Home")
+        usage.background()
+        for _ in 0..<200 where backgroundTime.events.count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(backgroundTime.events, ["begin after 0 requests", "end after 1 requests"])
+    }
+}
+
+#if canImport(UIKit) && !os(watchOS)
+    extension LogDuckUsageTests {
+        /// Outside an app (here, the test runner) there is no UIApplication:
+        /// beginning and ending must be a quiet no-op, not a crash.
+        func testUIKitBackgroundTimeIsSafeWithoutAnApplication() async {
+            let end = await UIKitBackgroundTime().begin(name: "test")
+            await end()
+            await end()
+        }
+    }
+#endif

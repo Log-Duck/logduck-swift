@@ -73,6 +73,7 @@ public final class LogDuckUsage: @unchecked Sendable {
     private let host: String
     private let appVersion: String?
     private let osVersion: String
+    private let backgroundTime: BackgroundTime?
 
     // MARK: - State, guarded by `lock`
 
@@ -126,7 +127,8 @@ public final class LogDuckUsage: @unchecked Sendable {
             queueFile: Self.defaultQueueFile(),
             flushInterval: 1,
             automaticLifecycle: true,
-            now: { Date() }
+            now: { Date() },
+            backgroundTime: Self.platformBackgroundTime()
         )
     }
 
@@ -140,7 +142,8 @@ public final class LogDuckUsage: @unchecked Sendable {
         queueFile: URL?,
         flushInterval: TimeInterval,
         automaticLifecycle: Bool,
-        now: @escaping @Sendable () -> Date
+        now: @escaping @Sendable () -> Date,
+        backgroundTime: BackgroundTime? = nil
     ) {
         self.key = key
         self.endpoint = baseURL.appendingPathComponent("v1/usage")
@@ -150,6 +153,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         self.queueFile = queueFile
         self.flushInterval = flushInterval
         self.now = now
+        self.backgroundTime = backgroundTime
         self.host = Bundle.main.bundleIdentifier ?? "app"
         self.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         self.osVersion = Self.currentOSVersion()
@@ -222,8 +226,12 @@ public final class LogDuckUsage: @unchecked Sendable {
     }
 
     /// Records `app.background` and sends what is queued at once, in a single
-    /// request. Until ``foreground()``, no timer runs. Recorded for you on iOS
-    /// and tvOS.
+    /// request. Until ``foreground()``, no timer runs. Recorded for you where
+    /// UIKit is available.
+    ///
+    /// Where UIKit is available the request runs inside a background task
+    /// (`beginBackgroundTask`), so the system does not suspend the app
+    /// mid-request. The queue is written to disk first either way.
     public func background() {
         record("app.background")
         locked {
@@ -232,7 +240,12 @@ public final class LogDuckUsage: @unchecked Sendable {
             timer?.cancel()
             timer = nil
         }
-        Task { await self.flushAndWait(maxBatches: 1, attempts: 1, persistFirst: true) }
+        let backgroundTime = self.backgroundTime
+        Task {
+            let end = await backgroundTime?.begin(name: "LogDuck usage flush")
+            await self.flushAndWait(maxBatches: 1, attempts: 1, persistFirst: true)
+            await end?()
+        }
     }
 
     // MARK: - Identity
@@ -588,6 +601,14 @@ public final class LogDuckUsage: @unchecked Sendable {
         }
     #endif
 
+    static func platformBackgroundTime() -> BackgroundTime? {
+        #if canImport(UIKit) && !os(watchOS)
+            return UIKitBackgroundTime()
+        #else
+            return nil
+        #endif
+    }
+
     // MARK: - Helpers
 
     private func locked<T>(_ body: () -> T) -> T {
@@ -672,6 +693,54 @@ public final class LogDuckUsage: @unchecked Sendable {
         return "\(name) \(number)"
     }
 }
+
+/// Asks the system for time to finish a flush after the app leaves the
+/// foreground.
+protocol BackgroundTime: Sendable {
+    /// Begins, and returns what ends it. Callable from any thread.
+    func begin(name: String) async -> @Sendable () async -> Void
+}
+
+#if canImport(UIKit) && !os(watchOS)
+    /// `beginBackgroundTask` around the background flush. Without it iOS can
+    /// suspend the process mid-request: nothing is lost, since the queue is on
+    /// disk, but the hits wait for the next launch.
+    struct UIKitBackgroundTime: BackgroundTime {
+        func begin(name: String) async -> @Sendable () async -> Void {
+            let assertion = await MainActor.run { BackgroundAssertion(name: name) }
+            return { await MainActor.run { assertion.end() } }
+        }
+    }
+
+    @MainActor
+    final class BackgroundAssertion {
+        private var identifier = UIBackgroundTaskIdentifier.invalid
+
+        init(name: String) {
+            guard let application = Self.application else { return }
+            identifier = application.beginBackgroundTask(withName: name) { [weak self] in
+                // The system's deadline: end now, or the app is killed rather
+                // than suspended. The flush itself is safe to abandon.
+                MainActor.assumeIsolated { self?.end() }
+            }
+        }
+
+        /// Idempotent: the flush and the expiration handler may both call it.
+        func end() {
+            guard identifier != .invalid, let application = Self.application else { return }
+            application.endBackgroundTask(identifier)
+            identifier = .invalid
+        }
+
+        /// Not `UIApplication.shared`, which is unavailable in an app extension
+        /// — and an extension may link this package. An extension has no
+        /// background tasks of its own, so there it answers nil.
+        private static var application: UIApplication? {
+            guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
+            return UIApplication.value(forKey: "sharedApplication") as? UIApplication
+        }
+    }
+#endif
 
 /// One hit on the wire. The property names are the wire names: flat, lowercase
 /// CloudEvents attributes, as the server's schema names them. Absent fields are
