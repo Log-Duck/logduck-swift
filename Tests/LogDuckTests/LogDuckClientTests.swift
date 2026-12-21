@@ -276,6 +276,42 @@ final class LogDuckClientTests: XCTestCase {
         }
     }
 
+    /// The server counts UTF-16 code units. A family emoji is one Character but
+    /// eleven code units, so counting Characters let it through to a 400.
+    func testLengthLimitsCountUTF16CodeUnits() async throws {
+        let family = "👨‍👩‍👧‍👦"
+        XCTAssertEqual(family.count, 1)
+        XCTAssertEqual(family.utf16.count, 11)
+
+        let tooLong: [LogDuckEvent] = [
+            LogDuckEvent(type: "ok", emoji: family),
+            LogDuckEvent(type: "ok", message: String(repeating: "😀", count: 251)),
+            LogDuckEvent(type: "ok", subject: String(repeating: "é\u{301}", count: 251)),
+        ]
+        for event in tooLong {
+            let transport = FakeTransport([.ok()])
+            let response = try await makeClient(transport).send(event)
+            XCTAssertNil(response)
+            XCTAssertEqual(transport.callCount, 0)
+        }
+
+        let transport = FakeTransport([.ok()])
+        let response = try await makeClient(transport).send(
+            LogDuckEvent(type: "ok", message: String(repeating: "😀", count: 250), emoji: "👍🏽")
+        )
+        XCTAssertNotNil(response)
+        XCTAssertEqual(transport.callCount, 1)
+    }
+
+    func testValidateConfigurationCountsSourceInUTF16CodeUnits() {
+        let client = LogDuckClient(
+            options: LogDuckOptions(apiKey: "ld_x", source: String(repeating: "😀", count: 101)),
+            transport: FakeTransport([.ok()]),
+            logger: SilentLogger()
+        )
+        XCTAssertFalse(client.validateConfiguration())
+    }
+
     func testFlagsAnAPIKeyWithoutTheLdPrefix() {
         let client = LogDuckClient(
             options: LogDuckOptions(apiKey: "oops", source: "s"),

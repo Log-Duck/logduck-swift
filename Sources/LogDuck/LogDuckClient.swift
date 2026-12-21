@@ -64,7 +64,7 @@ public final class LogDuckClient: Sendable {
         if options.source.isEmpty {
             logger.warn("validation failed: source is not configured")
             valid = false
-        } else if options.source.count > Limits.source {
+        } else if options.source.utf16.count > Limits.source {
             logger.warn("validation failed: source exceeds \(Limits.source) characters")
             valid = false
         }
@@ -115,6 +115,10 @@ public final class LogDuckClient: Sendable {
 
     // MARK: - Request construction
 
+    /// In UTF-16 code units, which is what the server's `.max()` counts (a
+    /// JavaScript string's length) and what the .NET client's `.Length` counts.
+    /// `String.count` counts grapheme clusters instead, so a family emoji is 1
+    /// here and 11 on the server.
     private enum Limits {
         static let type = 100
         static let source = 200
@@ -128,21 +132,21 @@ public final class LogDuckClient: Sendable {
         if event.type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "type is required"
         }
-        if event.type.count > Limits.type { return "type exceeds \(Limits.type) characters" }
+        if event.type.utf16.count > Limits.type { return "type exceeds \(Limits.type) characters" }
         if options.source.isEmpty { return "source is not configured" }
-        if options.source.count > Limits.source {
+        if options.source.utf16.count > Limits.source {
             return "source exceeds \(Limits.source) characters"
         }
-        if let subject = event.subject, subject.count > Limits.subject {
+        if let subject = event.subject, subject.utf16.count > Limits.subject {
             return "subject exceeds \(Limits.subject) characters"
         }
-        if let sessionId = event.sessionId, sessionId.count > Limits.sessionId {
+        if let sessionId = event.sessionId, sessionId.utf16.count > Limits.sessionId {
             return "sessionId exceeds \(Limits.sessionId) characters"
         }
-        if let message = event.message, message.count > Limits.message {
+        if let message = event.message, message.utf16.count > Limits.message {
             return "message exceeds \(Limits.message) characters"
         }
-        if let emoji = event.emoji, emoji.count > Limits.emoji {
+        if let emoji = event.emoji, emoji.utf16.count > Limits.emoji {
             return "emoji exceeds \(Limits.emoji) characters"
         }
         return nil
