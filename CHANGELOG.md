@@ -5,7 +5,9 @@ All notable changes to this package are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). SwiftPM has no registry: a version
 is released by pushing its git tag.
 
-## [Unreleased]
+## [1.1.0] - Unreleased
+
+1.1.0 starts the version line LogDuck launches with. The earlier 2.x tags were pre-launch and are being archived; their history is kept below.
 
 ### Added
 - `LogDuckError.code`: the server's `error.code` (`VALIDATION_ERROR`,

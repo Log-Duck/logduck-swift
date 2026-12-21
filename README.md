@@ -14,7 +14,7 @@ Swift Package Manager, via Xcode (*File → Add Package Dependencies*) or
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Log-Duck/logduck-swift.git", from: "2.0.0")
+    .package(url: "https://github.com/Log-Duck/logduck-swift.git", from: "1.1.0")
 ]
 ```
 
