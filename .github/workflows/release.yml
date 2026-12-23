@@ -44,12 +44,18 @@ jobs:
             exit 1
           fi
 
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME#v}"
-            if [[ "$tag" != "$src" ]]; then
-              echo "::error::Tag says $tag but logDuckSDKVersion is $src. Delete the tag, fix the constant, re-tag."
-              exit 1
-            fi
+          # A manual run must name the tag it releases: run on a branch, it
+          # would gate and release a commit no tag points at.
+          #   gh workflow run release.yml --ref v1.1.0
+          if [[ "${{ github.ref_type }}" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+            echo "::error::Run this on a v* tag ref (gh workflow run release.yml --ref v$src), not on '$GITHUB_REF_NAME'."
+            exit 1
+          fi
+
+          tag="${GITHUB_REF_NAME#v}"
+          if [[ "$tag" != "$src" ]]; then
+            echo "::error::Tag says $tag but logDuckSDKVersion is $src. Delete the tag, fix the constant, re-tag."
+            exit 1
           fi
 
           echo "Releasing version $src"
@@ -92,8 +98,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "${{ github.ref_type }}" != "tag" ]]; then
-            echo "Manual run — skipping release creation."
+          # A manual rerun for a tag whose push already released it.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists."
             exit 0
           fi
           gh release create "$GITHUB_REF_NAME" \
