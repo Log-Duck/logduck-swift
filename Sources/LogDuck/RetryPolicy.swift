@@ -36,6 +36,10 @@ enum RetryPolicy {
     /// that just asked us to back off.
     static let retryAfterFallback: TimeInterval = 60
 
+    /// The longest `Retry-After` taken at its word: a year. An absurd value
+    /// would trap when converted to `Int` for a message.
+    static let retryAfterMax: TimeInterval = 365 * 24 * 60 * 60
+
     static func decide(
         status: Int,
         retryAfterHeader: String?,
@@ -165,11 +169,11 @@ enum RetryPolicy {
         }
 
         if let seconds = TimeInterval(header), seconds.isFinite {
-            return max(0, seconds)
+            return min(max(0, seconds), retryAfterMax)
         }
 
         if let date = httpDate(from: header) {
-            return max(0, date.timeIntervalSince(now))
+            return min(max(0, date.timeIntervalSince(now)), retryAfterMax)
         }
 
         return nil

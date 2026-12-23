@@ -512,10 +512,11 @@ public struct URLSessionTransport: LogDuckTransport {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
-        self.session = URLSession(configuration: configuration)
+        self.session = URLSession(
+            configuration: configuration, delegate: RefuseRedirects.shared, delegateQueue: nil)
     }
 
-    /// Uses `session` as it is, timeouts included.
+    /// Uses `session` as it is, timeouts and redirect handling included.
     public init(session: URLSession) {
         self.session = session
     }
@@ -544,6 +545,22 @@ public struct URLSessionTransport: LogDuckTransport {
         } onCancel: {
             handle.cancel()
         }
+    }
+}
+
+/// Refuses every redirect, so the 3xx itself is the response. The API never
+/// redirects, and following one would hand `X-API-Key` to wherever it points.
+final class RefuseRedirects: NSObject, URLSessionTaskDelegate {
+    static let shared = RefuseRedirects()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 

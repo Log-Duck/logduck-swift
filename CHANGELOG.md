@@ -5,7 +5,7 @@ All notable changes to this package are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). SwiftPM has no registry: a version
 is released by pushing its git tag.
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-23
 
 1.1.0 starts the version line LogDuck launches with. The earlier 2.x tags were pre-launch and are being archived; their history is kept below.
 
@@ -31,7 +31,8 @@ is released by pushing its git tag.
 - Surrounding whitespace in `apiKey` is trimmed. An empty key, one with a
   control character, or a `baseURL` that is not https (http only for
   localhost) is a configuration error: `send` fails locally without a request.
-- A 3xx is no longer retried.
+- A redirect is neither followed nor retried, so the API key is never passed on
+  to another address.
 - `LogDuckResponse.ignoredFields` lists fields the server did not recognise;
   the client warns the first time it sees any.
 - `LogDuckUsage` sends its background flush inside a background task where UIKit
@@ -51,6 +52,7 @@ is released by pushing its git tag.
   longer logs that hits are not being recorded.
 - `background()` writes the queue to disk before it returns, rather than after
   any flush already in flight.
+- An absurdly large `Retry-After` no longer crashes the app; it is read as a year.
 - An event whose whole body would pass 64 KiB is refused before sending, with
   `PAYLOAD_TOO_LARGE`.
 - `LogDuckUsage` clips the app and OS versions to the server's 64 characters,

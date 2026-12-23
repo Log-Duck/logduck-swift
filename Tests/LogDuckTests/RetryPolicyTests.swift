@@ -114,6 +114,12 @@ final class RetryPolicyTests: XCTestCase {
         XCTAssertEqual(RetryPolicy.parseRetryAfter("Sun, 02 Aug 2026 08:59:30 GMT", now: now), 0)
     }
 
+    func testAnAbsurdRetryAfterIsCappedRatherThanTrapping() {
+        let decision = RetryPolicy.decide(
+            status: 429, retryAfterHeader: "1e300", body: "", attempt: 1, maxAttempts: 2, maxRetryDelay: 10)
+        XCTAssertEqual(failure(decision)?.retryAfter, RetryPolicy.retryAfterMax)
+    }
+
     // MARK: - The server's error body
 
     private func failure(_ decision: RetryDecision) -> LogDuckError? {
