@@ -39,11 +39,14 @@ public final class LogDuckUsage: @unchecked Sendable {
     static let queueLimit = 500
     /// A session ends after this long in the background.
     static let sessionTimeout: TimeInterval = 30 * 60
+    /// The longest one request may take, as for events.
+    static let requestTimeout: TimeInterval = 30
 
     // In UTF-16 code units, as the server (zod) counts them.
     private static let screenMax = 128
     private static let userIdMax = 128
     private static let installIdMax = 128
+    private static let versionMax = 64
     private static let dimensionKeysMax = 10
     private static let dimensionValueMax = 256
 
@@ -79,6 +82,9 @@ public final class LogDuckUsage: @unchecked Sendable {
     // MARK: - State, guarded by `lock`
 
     private let lock = NSLock()
+    /// Serializes writes of the queue file. Never taken while `lock` is held;
+    /// `lock` is taken inside it.
+    private let fileLock = NSLock()
     private var queue: [Hit] = []
     /// Hits recorded since the last flush began; reaching a batch flushes early.
     private var unflushed = 0
@@ -88,6 +94,9 @@ public final class LogDuckUsage: @unchecked Sendable {
     private var userId: String?
     private var lastScreen: String?
     private var opened = false
+    /// Launched into the background: `app.open` waits until the app first
+    /// becomes active, since nobody is using it until then.
+    private var openDeferred = false
     private var inBackground = false
     private var backgroundedAt: Date?
     private var timer: Task<Void, Never>?
@@ -146,7 +155,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         now: @escaping @Sendable () -> Date,
         backgroundTime: BackgroundTime? = nil
     ) {
-        self.key = key
+        self.key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         self.endpoint = baseURL.appendingPathComponent("v1/usage")
         self.transport = transport ?? URLSessionTransport()
         self.logger = logger
@@ -156,10 +165,12 @@ public final class LogDuckUsage: @unchecked Sendable {
         self.now = now
         self.backgroundTime = backgroundTime
         self.host = Bundle.main.bundleIdentifier ?? "app"
-        self.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-        self.osVersion = Self.currentOSVersion()
+        // The server refuses a hit whose versions run past 64.
+        self.appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .map { Self.clipped($0, to: Self.versionMax) }
+        self.osVersion = Self.clipped(Self.currentOSVersion(), to: Self.versionMax)
 
-        if key.isEmpty { warn("no key configured - every request will be refused") }
+        if self.key.isEmpty { warn("no key configured - every request will be refused") }
         self.dimensions = cleanDimensions(dimensions)
         // Present only if consent was granted in an earlier launch.
         self.installId = defaults.string(forKey: Self.installIdKey).map { Self.clipped($0, to: Self.installIdMax) }
@@ -169,7 +180,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         #if canImport(UIKit) && !os(watchOS)
             if automaticLifecycle {
                 observeLifecycle()
-                open()
+                openUnlessLaunchedInBackground()
             }
         #endif
     }
@@ -233,7 +244,9 @@ public final class LogDuckUsage: @unchecked Sendable {
     ///
     /// Where UIKit is available the request runs inside a background task
     /// (`beginBackgroundTask`), so the system does not suspend the app
-    /// mid-request. The queue is written to disk first either way.
+    /// mid-request; called on the main thread, the task begins before this
+    /// returns. Either way the queue is written to disk before this returns,
+    /// so a process killed in the background loses nothing.
     public func background() {
         record("app.background")
         locked {
@@ -242,13 +255,26 @@ public final class LogDuckUsage: @unchecked Sendable {
             timer?.cancel()
             timer = nil
         }
+        // Not on the flush chain: a flush in flight can take a minute, and
+        // the app may be suspended and killed long before that.
+        persist()
+
         let backgroundTime = self.backgroundTime
+        let begun: (@Sendable () async -> Void)? =
+            Thread.isMainThread
+            ? backgroundTime.map { time in MainActor.assumeIsolated { time.begin(name: Self.backgroundTaskName) } }
+            : nil
         Task {
-            let end = await backgroundTime?.begin(name: "LogDuck usage flush")
-            await self.flushAndWait(maxBatches: 1, attempts: 1, persistFirst: true)
+            var end = begun
+            if end == nil, let backgroundTime {
+                end = await MainActor.run { backgroundTime.begin(name: Self.backgroundTaskName) }
+            }
+            await self.flushAndWait(maxBatches: 1, attempts: 1)
             await end?()
         }
     }
+
+    private static let backgroundTaskName = "LogDuck usage flush"
 
     // MARK: - Identity
 
@@ -257,29 +283,25 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// `true` mints a random install ID, keeps it in `UserDefaults` and
     /// attaches it to every later hit; `false` deletes it and strips it from
     /// hits still queued, in memory and on disk. Nothing identifying is stored
-    /// before `consent(true)`.
+    /// before `consent(true)`. A request already in flight cannot be recalled,
+    /// so the hits it carries keep the ID they were sent with.
     public func consent(_ granted: Bool) {
-        locked {
+        let rewrite: Bool = locked {
             if granted {
                 if installId == nil {
                     let id = Self.newId()
                     defaults.set(id, forKey: Self.installIdKey)
                     installId = id
                 }
+                return false
             } else {
                 installId = nil
                 defaults.removeObject(forKey: Self.installIdKey)
                 for index in queue.indices { queue[index].installid = nil }
-                // Rewritten on the flush chain, so it never overlaps a flush.
-                if queueOnDisk {
-                    let previous = flushChain
-                    flushChain = Task {
-                        await previous?.value
-                        self.persist()
-                    }
-                }
+                return queueOnDisk
             }
         }
+        if rewrite { persist() }
     }
 
     /// Links later hits to your own user ID and marks them logged in. Stores
@@ -375,14 +397,12 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// - Parameters:
     ///   - maxBatches: Requests to make at most. `background()` makes one.
     ///   - attempts: 2 retries once on a 5xx or network failure, like events.
-    ///   - persistFirst: Write the queue to disk before sending, so a process
-    ///     killed mid-request loses nothing. The server deduplicates on `id`.
-    func flushAndWait(maxBatches: Int = .max, attempts: Int = 2, persistFirst: Bool = false) async {
+    func flushAndWait(maxBatches: Int = .max, attempts: Int = 2) async {
         let task: Task<Void, Never> = locked {
             let previous = flushChain
             let task = Task {
                 await previous?.value
-                await self.drain(maxBatches: maxBatches, attempts: attempts, persistFirst: persistFirst)
+                await self.drain(maxBatches: maxBatches, attempts: attempts)
             }
             flushChain = task
             return task
@@ -390,9 +410,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         await task.value
     }
 
-    private func drain(maxBatches: Int, attempts: Int, persistFirst: Bool) async {
-        if persistFirst { persist() }
-
+    private func drain(maxBatches: Int, attempts: Int) async {
         // The server said when to come back. Until then the hits wait, on disk
         // if a flush already wrote them there.
         let waitUntil: Date? = locked {
@@ -486,9 +504,10 @@ public final class LogDuckUsage: @unchecked Sendable {
         case delivered
         /// 413: the body was over the server's cap.
         case tooLarge
-        /// Any other 4xx but a 429: it will fail identically next time.
+        /// Any other non-2xx: it will fail identically next time.
         case rejected(status: Int)
-        /// 5xx, 429 or no response: worth sending again.
+        /// 5xx, 429 or no response: worth sending again. Any other status,
+        /// a 3xx included, is `rejected`.
         case failed(retryAfter: TimeInterval?)
     }
 
@@ -507,6 +526,7 @@ public final class LogDuckUsage: @unchecked Sendable {
                 request,
                 transport: transport,
                 maxAttempts: max(1, attempts),
+                timeout: Self.requestTimeout,
                 // A usage flush never waits out a rate-limit window; the hits
                 // stay queued for the next one instead.
                 maxRetryDelay: 0,
@@ -525,8 +545,8 @@ public final class LogDuckUsage: @unchecked Sendable {
             guard let status = error.status else { return .failed(retryAfter: nil) }
             if status == 413 { return .tooLarge }
             if status == 429 { return .failed(retryAfter: error.retryAfter) }
-            if (400..<500).contains(status) { return .rejected(status: status) }
-            return .failed(retryAfter: nil)
+            if (500..<600).contains(status) { return .failed(retryAfter: nil) }
+            return .rejected(status: status)
         }
     }
 
@@ -552,9 +572,12 @@ public final class LogDuckUsage: @unchecked Sendable {
         return caches.appendingPathComponent("logduck").appendingPathComponent("usage.json")
     }
 
-    /// Only ever called on the flush chain, which never overlaps itself.
+    /// Callable from any thread. The snapshot is taken inside `fileLock`, so
+    /// two writes can never land out of order and leave an older queue on disk.
     private func persist() {
         guard let queueFile else { return }
+        fileLock.lock()
+        defer { fileLock.unlock() }
         let snapshot: [Hit] = locked { queue }
         do {
             if snapshot.isEmpty {
@@ -589,19 +612,80 @@ public final class LogDuckUsage: @unchecked Sendable {
             let active = center.addObserver(
                 forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil
             ) { [weak self] _ in
-                guard let self else { return }
-                // Also posted at launch and after a pulled-down Control Centre;
-                // only a return from the background is a foreground.
-                if self.locked({ self.inBackground }) { self.foreground() }
+                self?.becameActive()
             }
             let background = center.addObserver(
                 forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
             ) { [weak self] _ in
-                self?.background()
+                self?.enteredBackground()
             }
             locked { observers = [active, background] }
         }
+
+        /// A silent push, a background fetch or a location update launches the
+        /// app without anyone using it. Recording `app.open` then would count a
+        /// visit that never happened, and fold the background launch and the
+        /// real use hours later into one session.
+        ///
+        /// `applicationState` is main-thread only. Created on the main thread,
+        /// as in `didFinishLaunching`, it is read at once; elsewhere the check
+        /// hops to the main thread. An app extension has no `UIApplication`,
+        /// and records `app.open` as before.
+        private func openUnlessLaunchedInBackground() {
+            let decide: @MainActor @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                if extensionSafeApplication()?.applicationState == .background {
+                    self.launchedInBackground()
+                } else {
+                    self.open()
+                }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(decide)
+            } else {
+                Task { @MainActor in decide() }
+            }
+        }
     #endif
+
+    /// The app was launched into the background: nothing is sent, and
+    /// `app.open` waits for ``becameActive()``.
+    func launchedInBackground() {
+        locked {
+            guard !opened else { return }
+            openDeferred = true
+            inBackground = true
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
+    /// `didBecomeActive`. Also posted at launch and after a pulled-down
+    /// Control Centre; only a return from the background is a foreground.
+    func becameActive() {
+        let action: (open: Bool, foreground: Bool) = locked {
+            if openDeferred {
+                openDeferred = false
+                // Anything recorded during the background launch belongs to
+                // no visit; this one starts fresh.
+                sessionId = Self.newId()
+                lastScreen = nil
+                inBackground = false
+                backgroundedAt = nil
+                return (true, false)
+            }
+            return (false, inBackground)
+        }
+        if action.open { open() }
+        if action.foreground { foreground() }
+    }
+
+    /// `didEnterBackground`. A background launch never entered the
+    /// foreground, so it has no `app.background` to record.
+    func enteredBackground() {
+        if locked({ openDeferred }) { return }
+        background()
+    }
 
     static func platformBackgroundTime() -> BackgroundTime? {
         #if canImport(UIKit) && !os(watchOS)
@@ -699,8 +783,11 @@ public final class LogDuckUsage: @unchecked Sendable {
 /// Asks the system for time to finish a flush after the app leaves the
 /// foreground.
 protocol BackgroundTime: Sendable {
-    /// Begins, and returns what ends it. Callable from any thread.
-    func begin(name: String) async -> @Sendable () async -> Void
+    /// Begins, synchronously, and returns what ends it. On the main actor
+    /// because `beginBackgroundTask` must be called before the
+    /// `didEnterBackground` handler returns, or the app may already be
+    /// suspended.
+    @MainActor func begin(name: String) -> @Sendable () async -> Void
 }
 
 #if canImport(UIKit) && !os(watchOS)
@@ -708,10 +795,19 @@ protocol BackgroundTime: Sendable {
     /// suspend the process mid-request: nothing is lost, since the queue is on
     /// disk, but the hits wait for the next launch.
     struct UIKitBackgroundTime: BackgroundTime {
-        func begin(name: String) async -> @Sendable () async -> Void {
-            let assertion = await MainActor.run { BackgroundAssertion(name: name) }
+        @MainActor func begin(name: String) -> @Sendable () async -> Void {
+            let assertion = BackgroundAssertion(name: name)
             return { await MainActor.run { assertion.end() } }
         }
+    }
+
+    /// Not `UIApplication.shared`, which is unavailable in an app extension —
+    /// and an extension may link this package. An extension has no
+    /// application of its own, so there it answers nil.
+    @MainActor
+    func extensionSafeApplication() -> UIApplication? {
+        guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
+        return UIApplication.value(forKey: "sharedApplication") as? UIApplication
     }
 
     @MainActor
@@ -734,13 +830,7 @@ protocol BackgroundTime: Sendable {
             identifier = .invalid
         }
 
-        /// Not `UIApplication.shared`, which is unavailable in an app extension
-        /// — and an extension may link this package. An extension has no
-        /// background tasks of its own, so there it answers nil.
-        private static var application: UIApplication? {
-            guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
-            return UIApplication.value(forKey: "sharedApplication") as? UIApplication
-        }
+        private static var application: UIApplication? { extensionSafeApplication() }
     }
 #endif
 

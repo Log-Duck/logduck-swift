@@ -541,7 +541,7 @@ final class RecordingBackgroundTime: BackgroundTime, @unchecked Sendable {
         recorded.append(event)
     }
 
-    func begin(name: String) async -> @Sendable () async -> Void {
+    @MainActor func begin(name: String) -> @Sendable () async -> Void {
         append("begin after \(transport.callCount) requests")
         return { self.append("end after \(self.transport.callCount) requests") }
     }
@@ -587,3 +587,116 @@ extension LogDuckUsageTests {
         }
     }
 #endif
+
+// MARK: - Background persistence, background launches, redirects
+
+extension LogDuckUsageTests {
+    private func makeUsage(transport: LogDuckTransport, backgroundTime: BackgroundTime? = nil) -> LogDuckUsage {
+        let clock = self.clock
+        return LogDuckUsage(
+            key: "ld_client_key",
+            baseURL: LogDuckOptions.defaultBaseURL,
+            dimensions: [:],
+            transport: transport,
+            logger: SilentLogger(),
+            defaults: defaults,
+            queueFile: queueFile,
+            flushInterval: 600,
+            automaticLifecycle: false,
+            now: { clock.now },
+            backgroundTime: backgroundTime
+        )
+    }
+
+    private func typesOnDisk() throws -> [String] {
+        let hits = try JSONDecoder().decode([Hit].self, from: Data(contentsOf: queueFile))
+        return hits.map(\.type)
+    }
+
+    /// The review's repro: with a foreground flush stuck on a slow server, the
+    /// queue file still did not exist a second after `background()`.
+    func testBackgroundWritesTheQueueToDiskBeforeReturningEvenWithAFlushInFlight() async throws {
+        let transport = SlowTransport(delay: 3, status: 503)
+        let usage = makeUsage(transport: transport)
+
+        usage.screen("A")
+        usage.flush()
+        for _ in 0..<200 where transport.requestTimeouts.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        usage.screen("B")
+        usage.background()
+
+        XCTAssertEqual(try typesOnDisk(), ["screen.view", "screen.view", "app.background"])
+    }
+
+    func testABackgroundLaunchDefersOpenUntilTheAppBecomesActive() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport: transport)
+
+        usage.launchedInBackground()
+        usage.screen("Prefetch")
+        usage.enteredBackground()
+        await usage.flushAndWait()
+        let backgroundSession = try allHits(transport).first?["sessionid"] as? String
+
+        usage.becameActive()
+        usage.becameActive()  // also posted after a pulled-down Control Centre
+        await usage.flushAndWait()
+
+        let sent = try allHits(transport)
+        XCTAssertEqual(
+            sent.map { $0["type"] as? String },
+            ["screen.view", "app.install", "app.open"],
+            "no app.background for a launch that never was in the foreground, and no app.foreground on activation"
+        )
+        XCTAssertNotEqual(sent[1]["sessionid"] as? String, backgroundSession, "the visit starts its own session")
+    }
+
+    func testAForegroundLaunchStillRecordsBackgroundAndForeground() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport: transport)
+
+        usage.open()
+        usage.becameActive()
+        usage.enteredBackground()
+        usage.becameActive()
+        await usage.flushAndWait()
+
+        XCTAssertEqual(
+            try allHits(transport).map { $0["type"] as? String },
+            ["app.install", "app.open", "app.background", "app.foreground"]
+        )
+    }
+
+    /// `beginBackgroundTask` must be called before the `didEnterBackground`
+    /// handler returns, which is on the main thread.
+    func testOnTheMainThreadTheBackgroundTaskBeginsBeforeBackgroundReturns() async throws {
+        let transport = FakeTransport([.noContent()])
+        let backgroundTime = RecordingBackgroundTime(transport)
+        let usage = makeUsage(transport: transport, backgroundTime: backgroundTime)
+        usage.screen("Home")
+
+        let begunOnReturn = await MainActor.run { () -> [String] in
+            usage.background()
+            return backgroundTime.events
+        }
+        XCTAssertEqual(begunOnReturn, ["begin after 0 requests"])
+
+        for _ in 0..<200 where backgroundTime.events.count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(backgroundTime.events, ["begin after 0 requests", "end after 1 requests"])
+    }
+
+    func testARedirectDropsTheBatchWithoutARetry() async throws {
+        let transport = FakeTransport([.status(302), .noContent()])
+        let usage = makeUsage(transport: transport)
+
+        usage.screen("Home")
+        await usage.flushAndWait()
+        await usage.flushAndWait()
+
+        XCTAssertEqual(transport.callCount, 1)
+    }
+}
