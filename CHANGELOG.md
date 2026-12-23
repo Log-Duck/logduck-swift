@@ -24,9 +24,21 @@ is released by pushing its git tag.
 - Cancelling the task that called `send` now throws `CancellationError` and
   cancels the request, whatever `throwOnError` says.
 - `timeout` now bounds the whole of each attempt, not just the gap between
-  packets.
+  packets, for a transport passed to the client too.
+- A send never blocks longer than `timeout + maxRetryDelay` (40 s by default),
+  retry included, as in the .NET client: the retry gets what is left of that
+  budget and is not made when its wait would not fit.
+- Surrounding whitespace in `apiKey` is trimmed. An empty key, one with a
+  control character, or a `baseURL` that is not https (http only for
+  localhost) is a configuration error: `send` fails locally without a request.
+- A 3xx is no longer retried.
+- `LogDuckResponse.ignoredFields` lists fields the server did not recognise;
+  the client warns the first time it sees any.
 - `LogDuckUsage` sends its background flush inside a background task where UIKit
-  has one, and waits out a 429's `Retry-After` before sending again.
+  has one, begun before the `didEnterBackground` handler returns, and waits out
+  a 429's `Retry-After` before sending again.
+- `LogDuckUsage` launched into the background (silent push, background fetch)
+  records `app.open` only when the app first becomes active, in a new session.
 
 ### Fixed
 - Length limits count UTF-16 code units, as the server does, so emoji no longer
@@ -37,12 +49,18 @@ is released by pushing its git tag.
 - `LogDuckUsage` caps each request at 64 KiB as well as 50 hits, and splits a
   batch the server refuses as too large (413) instead of dropping it. A 413 no
   longer logs that hits are not being recorded.
+- `background()` writes the queue to disk before it returns, rather than after
+  any flush already in flight.
+- An event whose whole body would pass 64 KiB is refused before sending, with
+  `PAYLOAD_TOO_LARGE`.
+- `LogDuckUsage` clips the app and OS versions to the server's 64 characters,
+  where an overlong one made every hit invalid.
 
-## [2.1.0] - 2026-10-26
+## 2.1.0 - 2026-10-26
 ### Added
 - `LogDuckUsage`: screen views and app lifecycle for the Site tab.
 
-## [2.0.0] - 2026-08-04
+## 2.0.0 - 2026-08-04
 ### Changed
 - **Breaking:** flat CloudEvents wire names (`sessionid`); adds `message`.
 
@@ -50,7 +68,5 @@ is released by pushing its git tag.
 ### Added
 - First release: `LogDuckClient`, retries with a reused `Idempotency-Key`.
 
-[Unreleased]: https://github.com/Log-Duck/logduck-swift/compare/v2.1.0...HEAD
-[2.1.0]: https://github.com/Log-Duck/logduck-swift/compare/v2.0.0...v2.1.0
-[2.0.0]: https://github.com/Log-Duck/logduck-swift/compare/v1.0.0...v2.0.0
+[1.1.0]: https://github.com/Log-Duck/logduck-swift/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Log-Duck/logduck-swift/releases/tag/v1.0.0

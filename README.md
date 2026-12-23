@@ -4,8 +4,8 @@ Official Swift SDK for [LogDuck](https://logduck.com) — send events from your
 app and get notified about the ones that matter.
 
 iOS 13+, iPadOS, Mac Catalyst, macOS 10.15+, tvOS 13+, watchOS 6+, visionOS 1+
-and Linux. Swift 5.9 or later; CI tests Swift 6.0 and the newest release. No
-dependencies.
+and Linux. Swift 6.0 or later (Xcode 16); CI tests Swift 6.0 and the newest
+release. No dependencies.
 
 ## Installation
 
@@ -18,9 +18,10 @@ dependencies: [
 ]
 ```
 
-`from:` means "up to the next major", so `from: "1.0.0"` resolves 1.x and stops
-short of 2.0.0 — which is where the flat CloudEvents wire names and `message`
-live. Anyone who took the previous line from this file is still on 1.x.
+1.1.0 starts the version line LogDuck launches with; the 2.x tags were
+pre-launch and are withdrawn. Ask for `from: "1.1.0"`, not `"1.0.0"`: 1.0.0 is
+the pre-launch wire format, which sends `sessionId` where the server reads
+`sessionid`, and has no `message`.
 
 ## Quick start
 
@@ -65,9 +66,9 @@ let logduck = LogDuckClient(
         source: "ios-app",                      // required — which app sent this, max 200 chars
         throwOnError: false,                    // optional, default false — true throws instead of returning nil
         retryEnabled: true,                     // optional, default true  — retry once on 5xx, network errors and 429
-        maxRetryDelay: 10,                      // optional, default 10    — never block your caller longer, seconds
+        maxRetryDelay: 10,                      // optional, default 10    — longest wait for a 429's Retry-After, seconds
         timeout: 30,                            // optional, default 30    — longest one attempt may take, seconds
-        baseURL: URL(string: "https://api.logduck.com")!  // optional — only for a self-hosted deployment
+        baseURL: URL(string: "https://api.logduck.com")!  // optional — https only; http just for localhost
     )
     // transport: URLSessionTransport(),        // optional — swap the HTTP layer, mainly for tests
     // logger: PrintLogger()                    // optional, default PrintLogger — see Logging below
@@ -87,7 +88,24 @@ try await logduck.send(
 ```
 
 Lengths count UTF-16 code units, as the server does: most emoji count as two.
-An event that breaks a limit is refused before it is sent.
+An event that breaks a limit is refused before it is sent, and so is one whose
+whole request body would pass the server's 64 KiB.
+
+**A send never blocks longer than `timeout + maxRetryDelay`** (40 s by
+default), retry included: the retry gets only what is left of that budget, and
+is not made when its wait would not fit. That holds for a transport you pass in
+too.
+
+Surrounding whitespace in `apiKey` is trimmed. A key that is then empty or
+holds a control character, or a `baseURL` that is not https (plain http is
+allowed for `localhost`, `127.0.0.1` and `::1`), is a configuration error:
+`validateConfiguration()` reports it, and every `send` fails locally without
+making a request.
+
+If the server stored the event without some top-level fields because it did not
+recognise them, the response lists them in `ignoredFields` and the client logs
+a warning the first time. From this SDK that means it and the server disagree
+on a field name: update the SDK.
 
 One client is enough for a process. It is `Sendable`, so it can be held in a
 `let` and used from any actor.
@@ -174,7 +192,8 @@ do {
 | 429 | `RATE_LIMIT_ERROR` | Too many requests this minute; see below |
 | 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached. Never retried; `retryAfter` is the time to the reset, or `nil` if the server did not say |
 | none | `nil` | No response: network failure or timeout |
-| 400 | `nil` | Refused by the SDK before sending; `message` names the rule |
+| 400 | `nil` | Refused by the SDK before sending — an event that breaks a rule, or a configuration error; `message` names it |
+| 413 | `PAYLOAD_TOO_LARGE` | Refused by the SDK before sending: the request body would be over 64 KiB |
 
 Cancelling the task that called `send` throws `CancellationError`, whatever
 `throwOnError` says.
@@ -198,7 +217,7 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 | 5xx, network failure, timeout | retried once after 1 second |
 | 429 | retried once after the server's `Retry-After`, but only if that fits inside `maxRetryDelay` |
 | 429 `EVENT_CAP_EXCEEDED` | never retried — only the next billing cycle clears it |
-| Any other 4xx | never retried — it will fail identically the second time |
+| Any other status, 3xx included | never retried — it will fail identically the second time |
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
 can be as much as 60 seconds. Blocking your caller that long is rarely
@@ -274,16 +293,22 @@ the address.
 Until `consent(true)`, nothing identifying is stored on the device. The SDK
 keeps one flag recording that the app has been installed, and unsent hits in
 the caches directory. Those hits hold the install ID and user ID until they are
-sent; `consent(false)` strips the install ID from them.
+sent; `consent(false)` strips the install ID from them, though a request
+already in flight cannot be recalled.
 
 Hits are batched: sent a second after the first hit queues, at 50, and at once
 when the app goes to the background — one request, inside a background task
-where UIKit has one, with no timers running until it returns. A request holds
-at most 50 hits and 64 KiB. A hit that cannot be sent (offline, a 5xx, a 429)
-stays queued, on disk, for the next flush, which waits out any `Retry-After`;
-up to 500 are kept. A 413 splits the batch; a single hit too large on its own is
-dropped with a warning. Any other 4xx drops the batch and warns once, so a
-wrong key is visible in your logs rather than silently counted as nothing.
+where UIKit has one, with no timers running until it returns. The queue is
+written to disk before the app is let go. An app launched into the background,
+by a silent push or a background fetch, records no `app.open` and sends nothing
+until it first becomes active; `app.open` then starts a new session.
+
+A request holds at most 50 hits and 64 KiB. A hit that cannot be sent (offline,
+a 5xx, a 429) stays queued, on disk, for the next flush, which waits out any
+`Retry-After`; up to 500 are kept. A 413 splits the batch; a single hit too
+large on its own is dropped with a warning. Any other status but a 5xx, a 3xx
+included, drops the batch and warns once, so a wrong key is visible in your logs
+rather than silently counted as nothing.
 
 ### Privacy manifest
 
