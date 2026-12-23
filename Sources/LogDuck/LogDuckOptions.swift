@@ -3,6 +3,10 @@ import Foundation
 /// Configuration for ``LogDuckClient``.
 public struct LogDuckOptions: Sendable {
     /// Your LogDuck API key (required). Must start with `ld_`.
+    ///
+    /// Surrounding whitespace is trimmed. A key that is then empty or holds a
+    /// control character makes every send fail locally, as a configuration
+    /// error, without a request.
     public var apiKey: String
 
     /// Identifies the app or service sending events (required, max 200).
@@ -31,12 +35,17 @@ public struct LogDuckOptions: Sendable {
 
     /// The longest one attempt may take, start to finish, in seconds.
     ///
-    /// With the single retry, `send` can take about twice this plus a second.
-    /// Applies to the default transport; one passed to the client brings its
-    /// own timeouts.
+    /// A send never blocks longer than `timeout + maxRetryDelay` (40 s by
+    /// default), retry included: the retry gets only what is left of that
+    /// budget, and is not made when its wait would not fit. This holds for a
+    /// transport passed to the client too. Zero or infinity means no limit.
     public var timeout: TimeInterval
 
     /// API base URL. Override only for a self-hosted deployment or in tests.
+    ///
+    /// Must be an absolute `https` URL; plain `http` is accepted only for
+    /// `localhost`, `127.0.0.1` and `::1`. Anything else makes every send fail
+    /// locally, as a configuration error.
     public var baseURL: URL
 
     /// The LogDuck API.

@@ -26,7 +26,8 @@ public struct LogDuckError: Error, Sendable {
     /// The server's `error.code`, e.g. `VALIDATION_ERROR`, `RATE_LIMIT_ERROR`,
     /// `EVENT_CAP_EXCEEDED` or `PAYLOAD_TOO_LARGE`. `nil` when the request got
     /// no response, the response carried no code, or the client refused the
-    /// event itself.
+    /// event itself — except for a body over 64 KiB, which the client refuses
+    /// with `PAYLOAD_TOO_LARGE` as the server would.
     public let code: String?
 
     public init(

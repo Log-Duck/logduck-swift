@@ -25,22 +25,50 @@ public final class LogDuckClient: Sendable {
     private let options: LogDuckOptions
     private let transport: LogDuckTransport
     private let logger: LogDuckLogger
+    /// Why no request can be sent, or `nil`. Fixed at construction: options
+    /// are a value, so they cannot change afterwards.
+    private let configurationProblem: String?
 
     public init(
         options: LogDuckOptions,
         transport: LogDuckTransport? = nil,
         logger: LogDuckLogger = PrintLogger()
     ) {
+        var options = options
+        // A key pasted from a dashboard or read from a file often carries a
+        // newline, which no header can hold.
+        options.apiKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         self.options = options
         self.transport = transport ?? URLSessionTransport(timeout: options.timeout)
         self.logger = logger
+        self.configurationProblem = Self.apiKeyProblem(options.apiKey) ?? Self.baseURLProblem(options.baseURL)
 
-        if options.apiKey.isEmpty {
-            logger.warn("API key is not configured - all requests will fail")
+        if let configurationProblem {
+            logger.warn("\(configurationProblem) - all requests will fail")
         }
         if options.source.isEmpty {
             logger.warn("source is not configured - all requests will fail")
         }
+    }
+
+    /// Never names the key: a message that quoted it would put it in a log.
+    static func apiKeyProblem(_ key: String) -> String? {
+        if key.isEmpty { return "API key is not configured" }
+        let control = key.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+        return control ? "API key is invalid" : nil
+    }
+
+    /// An absolute http(s) URL with a host. Plain http only for this machine:
+    /// anywhere else it would send the key in the clear.
+    static func baseURLProblem(_ url: URL) -> String? {
+        let scheme = url.scheme?.lowercased()
+        guard let host = url.host?.lowercased(), !host.isEmpty, scheme == "https" || scheme == "http" else {
+            return "baseURL is not an absolute http(s) URL"
+        }
+        if scheme == "http", !["localhost", "127.0.0.1", "::1", "[::1]"].contains(host) {
+            return "baseURL must use https unless it is localhost"
+        }
+        return nil
     }
 
     // MARK: - Configuration
@@ -53,8 +81,8 @@ public final class LogDuckClient: Sendable {
     public func validateConfiguration() -> Bool {
         var valid = true
 
-        if options.apiKey.isEmpty {
-            logger.warn("validation failed: API key is not configured")
+        if let problem = Self.apiKeyProblem(options.apiKey) {
+            logger.warn("validation failed: \(problem)")
             valid = false
         } else if !options.apiKey.hasPrefix("ld_") {
             logger.warn("validation failed: API key must start with 'ld_'")
@@ -66,6 +94,11 @@ public final class LogDuckClient: Sendable {
             valid = false
         } else if options.source.utf16.count > Limits.source {
             logger.warn("validation failed: source exceeds \(Limits.source) characters")
+            valid = false
+        }
+
+        if let problem = Self.baseURLProblem(options.baseURL) {
+            logger.warn("validation failed: \(problem)")
             valid = false
         }
 
@@ -86,6 +119,9 @@ public final class LogDuckClient: Sendable {
     /// decision, not a failure to hide from it.
     @discardableResult
     public func send(_ event: LogDuckEvent) async throws -> LogDuckResponse? {
+        if let problem = configurationProblem {
+            return try fail(LogDuckError(problem, status: 400), "configuration invalid: \(problem)")
+        }
         if let problem = validate(event) {
             return try fail(LogDuckError(problem, status: 400), "validation failed: \(problem)")
         }
@@ -110,10 +146,23 @@ public final class LogDuckClient: Sendable {
             return try fail(LogDuckError(problem, status: 400), "validation failed: \(problem)")
         }
 
+        // The fields' own limits are in code units, and one escaped control
+        // character is six bytes, so together they can still pass the
+        // server's cap on the whole body.
+        let bodyBytes = request.httpBody?.count ?? 0
+        if bodyBytes > Limits.bodyBytes {
+            let problem = "event is \(bodyBytes) bytes as JSON; the limit is \(Limits.bodyBytes)"
+            return try fail(
+                LogDuckError(problem, status: 413, code: "PAYLOAD_TOO_LARGE"),
+                "validation failed: \(problem)"
+            )
+        }
+
         let outcome = try await performWithRetry(
             request,
             transport: transport,
             maxAttempts: options.retryEnabled ? 2 : 1,
+            timeout: options.timeout,
             maxRetryDelay: options.maxRetryDelay,
             logger: logger
         )
@@ -142,6 +191,8 @@ public final class LogDuckClient: Sendable {
         /// Bytes, not code units: the server measures `data` as compact UTF-8
         /// JSON. 56 KiB of the 64 KiB body cap, leaving room for the rest.
         static let dataBytes = 56 * 1024
+        /// The server refuses a request body over this with a 413.
+        static let bodyBytes = 64 * 1024
     }
 
     private func validate(_ event: LogDuckEvent) -> String? {
@@ -218,14 +269,25 @@ public final class LogDuckClient: Sendable {
     // MARK: - Outcomes
 
     private func decode(_ data: Data) throws -> LogDuckResponse? {
+        let response: LogDuckResponse
         do {
-            return try JSONDecoder().decode(LogDuckResponse.self, from: data)
+            response = try JSONDecoder().decode(LogDuckResponse.self, from: data)
         } catch {
             return try fail(
                 LogDuckError("Failed to decode response: \(error)", status: 200),
                 "event failed: could not decode response"
             )
         }
+        // The server strips a field it does not know rather than refusing the
+        // event. This SDK sends only fields it knows, so this means the two
+        // disagree on a name — the failure that once lost session grouping
+        // for days. Once per process: it is the same every time.
+        if let ignored = response.ignoredFields, !ignored.isEmpty, ignoredFieldsWarning.first() {
+            logger.warn(
+                "the server ignored fields this SDK sent: \(ignored.joined(separator: ", ")) - update the SDK"
+            )
+        }
+        return response
     }
 
     /// Throw or warn-and-return-nil, depending on `throwOnError`.
@@ -247,6 +309,11 @@ enum RequestOutcome {
 /// Shared by the events client and the usage tracker so the two cannot drift
 /// on what counts as retryable. The request is sent unchanged on a retry.
 ///
+/// The whole call has a budget of `timeout + maxRetryDelay`, as in the .NET
+/// client: each attempt gets `timeout` or what is left of the budget, whichever
+/// is less, and a retry happens only when its wait ends before the budget does.
+/// A non-positive or infinite `timeout` means no limit at all.
+///
 /// Throws only `CancellationError`, when the calling task is cancelled: that
 /// is the caller's decision, so it is neither retried nor reported as a
 /// network failure.
@@ -254,16 +321,32 @@ func performWithRetry(
     _ request: URLRequest,
     transport: LogDuckTransport,
     maxAttempts: Int,
+    timeout: TimeInterval,
     maxRetryDelay: TimeInterval,
     logger: LogDuckLogger
 ) async throws -> RequestOutcome {
+    let limited = timeout.isFinite && timeout > 0
+    let budget = limited ? timeout + max(maxRetryDelay.isNaN ? 0 : maxRetryDelay, 0) : .infinity
+    let started = ProcessInfo.processInfo.systemUptime
+    func elapsed() -> TimeInterval { ProcessInfo.processInfo.systemUptime - started }
+
     for attempt in 1...maxAttempts {
         try Task.checkCancellation()
         let decision: RetryDecision
         var payload = Data()
+        let fits: (TimeInterval) -> Bool = { wait in elapsed() + wait < budget }
 
         do {
-            let (data, response) = try await transport.perform(request)
+            var request = request
+            var attemptTimeout = TimeInterval.infinity
+            if limited {
+                attemptTimeout = min(timeout, budget - elapsed())
+                // Never reached on the first attempt, and a retry is only made
+                // when its wait fits; this guards the arithmetic.
+                if attemptTimeout <= 0 { throw LogDuckError("Request timed out") }
+                request.timeoutInterval = attemptTimeout
+            }
+            let (data, response) = try await performAttempt(request, transport: transport, timeout: attemptTimeout)
             payload = data
             decision = RetryPolicy.decide(
                 status: response.statusCode,
@@ -271,7 +354,8 @@ func performWithRetry(
                 body: String(data: data, encoding: .utf8) ?? "",
                 attempt: attempt,
                 maxAttempts: maxAttempts,
-                maxRetryDelay: maxRetryDelay
+                maxRetryDelay: maxRetryDelay,
+                fits: fits
             )
         } catch {
             // The transport's own error for a cancelled request is usually a
@@ -280,7 +364,8 @@ func performWithRetry(
             decision = RetryPolicy.decideTransportFailure(
                 error: error,
                 attempt: attempt,
-                maxAttempts: maxAttempts
+                maxAttempts: maxAttempts,
+                fits: fits
             )
         }
 
@@ -300,6 +385,95 @@ func performWithRetry(
 
     // Unreachable: the last attempt always succeeds or fails.
     return .failed(LogDuckError("No attempt was made"), warning: "request failed")
+}
+
+/// One attempt, ended with `LogDuckError("Request timed out")` once `timeout` passes.
+///
+/// The limit is enforced here and not left to the transport, so it holds for
+/// one passed to the client too, and covers the whole attempt — connecting,
+/// the headers and the body. It returns at the deadline even if the transport
+/// ignores the cancellation it is then sent.
+func performAttempt(
+    _ request: URLRequest,
+    transport: LogDuckTransport,
+    timeout: TimeInterval
+) async throws -> (Data, HTTPURLResponse) {
+    guard timeout.isFinite else { return try await transport.perform(request) }
+    let race = AttemptRace()
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            race.start(
+                continuation,
+                work: Task { try await transport.perform(request) },
+                timer: Task {
+                    try await sleep(seconds: timeout)
+                    race.finish(.failure(LogDuckError("Request timed out")))
+                }
+            )
+        }
+    } onCancel: {
+        race.finish(.failure(CancellationError()))
+    }
+}
+
+/// Resumes the attempt's continuation exactly once: with the transport's
+/// answer, the timeout, or the caller's cancellation, whichever comes first.
+/// The losers are cancelled.
+private final class AttemptRace: @unchecked Sendable {
+    typealias Answer = Result<(Data, HTTPURLResponse), Error>
+
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    private var work: Task<(Data, HTTPURLResponse), Error>?
+    private var timer: Task<Void, Error>?
+    private var started = false
+    /// An answer that arrived before `start` — a caller already cancelled.
+    private var early: Answer?
+
+    func start(
+        _ continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>,
+        work: Task<(Data, HTTPURLResponse), Error>,
+        timer: Task<Void, Error>
+    ) {
+        lock.lock()
+        started = true
+        let early = self.early
+        if early == nil {
+            self.continuation = continuation
+            self.work = work
+            self.timer = timer
+        }
+        lock.unlock()
+
+        if let early {
+            work.cancel()
+            timer.cancel()
+            continuation.resume(with: early)
+            return
+        }
+        Task {
+            let answer: Answer
+            do { answer = .success(try await work.value) } catch { answer = .failure(error) }
+            self.finish(answer)
+        }
+    }
+
+    func finish(_ answer: Answer) {
+        lock.lock()
+        guard let continuation else {
+            if !started, early == nil { early = answer }
+            lock.unlock()
+            return
+        }
+        self.continuation = nil
+        let work = self.work
+        let timer = self.timer
+        lock.unlock()
+
+        work?.cancel()
+        timer?.cancel()
+        continuation.resume(with: answer)
+    }
 }
 
 /// `Task.sleep`, clamped: `UInt64(_:)` traps on a value it cannot hold, and
@@ -400,6 +574,23 @@ private final class CancellableTask: @unchecked Sendable {
         task?.cancel()
     }
 }
+
+/// Answers `true` once, then `false` for ever: a warning that is the same
+/// every time is logged once per process.
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func first() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
+    }
+}
+
+let ignoredFieldsWarning = Once()
 
 /// JSON as the server's `JSON.stringify` writes it: no whitespace, and `/` left
 /// unescaped (Foundation writes `\/` by default), so a byte count here matches

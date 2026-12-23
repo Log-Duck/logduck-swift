@@ -42,7 +42,8 @@ enum RetryPolicy {
         body: String,
         attempt: Int,
         maxAttempts: Int,
-        maxRetryDelay: TimeInterval
+        maxRetryDelay: TimeInterval,
+        fits: (TimeInterval) -> Bool = { _ in true }
     ) -> RetryDecision {
         if (200..<300).contains(status) {
             return .succeed
@@ -75,7 +76,7 @@ enum RetryPolicy {
         if status == 429 {
             let retryAfter = parseRetryAfter(retryAfterHeader)
 
-            if attempt < maxAttempts, retryAfter <= maxRetryDelay {
+            if attempt < maxAttempts, retryAfter <= maxRetryDelay, fits(retryAfter) {
                 return .retry(
                     delay: retryAfter,
                     reason: "rate limited, retrying in \(Int(retryAfter))s"
@@ -96,8 +97,10 @@ enum RetryPolicy {
             )
         }
 
-        // Any other 4xx is our fault and will fail identically next time.
-        if (400..<500).contains(status) {
+        // Any other 4xx is our fault and will fail identically next time. A
+        // 3xx or 1xx is no better: the API never redirects, so one means a
+        // wrong baseURL or a proxy, and repeating the request changes nothing.
+        if !(500..<600).contains(status) {
             let message = server.message ?? clientErrorMessage(status)
             return .fail(
                 error: LogDuckError(message, status: status, body: body, code: server.code),
@@ -105,18 +108,18 @@ enum RetryPolicy {
             )
         }
 
-        if attempt < maxAttempts {
+        if attempt < maxAttempts, fits(transientRetryDelay) {
             return .retry(
                 delay: transientRetryDelay,
                 reason: "request failed with status \(status), retrying"
             )
         }
 
-        var message = "Request failed with status \(status) after \(maxAttempts) attempts"
+        var message = "Request failed with status \(status) after \(attempts(attempt))"
         if let detail = server.message { message += ": \(detail)" }
         return .fail(
             error: LogDuckError(message, status: status, body: body, code: server.code),
-            warning: "event failed after \(maxAttempts) attempts"
+            warning: "event failed after \(attempts(attempt))"
         )
     }
 
@@ -124,9 +127,10 @@ enum RetryPolicy {
     static func decideTransportFailure(
         error: Error,
         attempt: Int,
-        maxAttempts: Int
+        maxAttempts: Int,
+        fits: (TimeInterval) -> Bool = { _ in true }
     ) -> RetryDecision {
-        if attempt < maxAttempts {
+        if attempt < maxAttempts, fits(transientRetryDelay) {
             return .retry(
                 delay: transientRetryDelay,
                 reason: "request failed (\(error.localizedDescription)), retrying"
@@ -135,10 +139,14 @@ enum RetryPolicy {
 
         return .fail(
             error: LogDuckError(
-                "\(error.localizedDescription) (after \(maxAttempts) attempts)"
+                "\(error.localizedDescription) (after \(attempts(attempt)))"
             ),
-            warning: "event failed after \(maxAttempts) attempts"
+            warning: "event failed after \(attempts(attempt))"
         )
+    }
+
+    private static func attempts(_ count: Int) -> String {
+        count == 1 ? "1 attempt" : "\(count) attempts"
     }
 
     /// Seconds to wait, from either form the spec allows.

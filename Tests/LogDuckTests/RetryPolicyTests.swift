@@ -48,6 +48,24 @@ final class RetryPolicyTests: XCTestCase {
         }
     }
 
+    func testA3xxNeverRetries() {
+        // The API never redirects: a 3xx is a wrong baseURL or a proxy.
+        for status in [301, 302, 304, 307, 308] {
+            guard case .fail = decide(status, attempt: 1) else {
+                return XCTFail("\(status) should not retry")
+            }
+        }
+    }
+
+    func testARetryThatDoesNotFitTheBudgetIsNotMade() {
+        let decision = RetryPolicy.decide(
+            status: 503, retryAfterHeader: nil, body: "", attempt: 1, maxAttempts: 2, maxRetryDelay: 10,
+            fits: { _ in false }
+        )
+        guard case let .fail(error, _) = decision else { return XCTFail("expected a failure") }
+        XCTAssertEqual(error.message, "Request failed with status 503 after 1 attempt")
+    }
+
     func test429RetriesWhenTheWaitIsWithinTheCap() {
         guard case let .retry(delay, _) = decide(429, retryAfter: "5", cap: 10) else {
             return XCTFail("a 5s wait under a 10s cap should retry")
