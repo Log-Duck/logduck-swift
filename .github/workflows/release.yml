@@ -1,6 +1,6 @@
 # Cuts a release.
 #
-#   git tag v1.1.0 && git push origin v1.1.0
+#   git tag vX.Y.Z && git push origin vX.Y.Z
 #
 # Swift Package Manager has no registry: consumers resolve this package
 # straight from the git tag, so pushing the tag *is* the release. There is
@@ -46,7 +46,7 @@ jobs:
 
           # A manual run must name the tag it releases: run on a branch, it
           # would gate and release a commit no tag points at.
-          #   gh workflow run release.yml --ref v1.1.0
+          #   gh workflow run release.yml --ref vX.Y.Z
           if [[ "${{ github.ref_type }}" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
             echo "::error::Run this on a v* tag ref (gh workflow run release.yml --ref v$src), not on '$GITHUB_REF_NAME'."
             exit 1

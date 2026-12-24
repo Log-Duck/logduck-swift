@@ -5,9 +5,9 @@ All notable changes to this package are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). SwiftPM has no registry: a version
 is released by pushing its git tag.
 
-## [1.1.0] - 2026-12-23
+## [0.1.0] - 2026-12-23
 
-1.1.0 starts the version line LogDuck launches with. The earlier 2.x tags were pre-launch and are being archived; their history is kept below.
+The first beta. Until 1.1.0, a new minor version may contain breaking changes; this file lists them. The higher-numbered versions below came before it. They were pre-launch, and their tags are being archived.
 
 ### Added
 - `LogDuckError.code`: the server's `error.code` (`VALIDATION_ERROR`,
@@ -66,9 +66,8 @@ is released by pushing its git tag.
 ### Changed
 - **Breaking:** flat CloudEvents wire names (`sessionid`); adds `message`.
 
-## [1.0.0] - 2026-08-02
+## 1.0.0 - 2026-08-02
 ### Added
 - First release: `LogDuckClient`, retries with a reused `Idempotency-Key`.
 
-[1.1.0]: https://github.com/Log-Duck/logduck-swift/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/Log-Duck/logduck-swift/releases/tag/v1.0.0
+[0.1.0]: https://github.com/Log-Duck/logduck-swift/releases/tag/v0.1.0

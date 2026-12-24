@@ -7,6 +7,9 @@ iOS 13+, iPadOS, Mac Catalyst, macOS 10.15+, tvOS 13+, watchOS 6+, visionOS 1+
 and Linux. Swift 6.0 or later (Xcode 16); CI tests Swift 6.0 and the newest
 release. No dependencies.
 
+> **Beta.** The API may still change: until 1.1.0, a new minor version may contain
+> breaking changes. The [changelog](CHANGELOG.md) lists them.
+
 ## Installation
 
 Swift Package Manager, via Xcode (*File → Add Package Dependencies*) or
@@ -14,14 +17,13 @@ Swift Package Manager, via Xcode (*File → Add Package Dependencies*) or
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Log-Duck/logduck-swift.git", from: "1.1.0")
+    .package(url: "https://github.com/Log-Duck/logduck-swift.git", .upToNextMinor(from: "0.1.0"))
 ]
 ```
 
-1.1.0 starts the version line LogDuck launches with; the 2.x tags were
-pre-launch and are withdrawn. Ask for `from: "1.1.0"`, not `"1.0.0"`: 1.0.0 is
-the pre-launch wire format, which sends `sessionId` where the server reads
-`sessionid`, and has no `message`.
+A plain `from: "0.1.0"` would also accept 0.2.0, which may break your build while
+the SDK is in beta. Versions 1.0.0 to 2.1.0 were pre-launch and are withdrawn;
+don't use them.
 
 ## Quick start
 
@@ -393,7 +395,7 @@ swift build -Xswiftc -strict-concurrency=complete
 
 SwiftPM has no registry — the git tag *is* the release. Bump
 `logDuckSDKVersion` in `Sources/LogDuck/LogDuckClient.swift`, commit, then
-`git tag v1.1.0 && git push origin v1.1.0`. Because the tag is live the moment
+`git tag vX.Y.Z && git push origin vX.Y.Z`. Because the tag is live the moment
 it is pushed, `release.yml` runs the suite as a gate after the fact: if it
 fails, delete the tag.
 
