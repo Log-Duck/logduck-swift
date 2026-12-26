@@ -73,6 +73,7 @@ final class LogDuckUsageTests: XCTestCase {
     private func makeUsage(
         _ transport: FakeTransport,
         dimensions: [String: String] = [:],
+        userId: String? = nil,
         logger: LogDuckLogger = SilentLogger()
     ) -> LogDuckUsage {
         let clock = self.clock
@@ -80,6 +81,7 @@ final class LogDuckUsageTests: XCTestCase {
             key: "ld_client_key",
             baseURL: LogDuckOptions.defaultBaseURL,
             dimensions: dimensions,
+            userId: userId,
             transport: transport,
             logger: logger,
             defaults: defaults,
@@ -271,6 +273,24 @@ final class LogDuckUsageTests: XCTestCase {
         XCTAssertNil(sent[1]["loggedin"])
         // identify alone stores nothing on the device.
         XCTAssertNil(defaults.string(forKey: LogDuckUsage.installIdKey))
+    }
+
+    func testUserIdFromTheInitializerIsOnEveryHitUntilClearIdentity() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport, userId: "  user_42  ")
+
+        usage.consent(true)
+        usage.open()
+        usage.clearIdentity()
+        usage.screen("SignedOut")
+        await usage.flushAndWait()
+
+        let sent = try allHits(transport)
+        XCTAssertEqual(sent.map { $0["type"] as? String }, ["app.install", "app.open", "screen.view"])
+        XCTAssertEqual(sent.map { $0["userid"] as? String }, ["user_42", "user_42", nil])
+        XCTAssertEqual(sent.map { $0["loggedin"] as? Bool }, [true, true, nil])
+        // The install ID is consent's, not the user's.
+        XCTAssertNotNil(sent[2]["installid"])
     }
 
     func testDropsInvalidDimensions() async throws {

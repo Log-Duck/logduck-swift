@@ -306,7 +306,9 @@ watchOS and Linux call `open()`, `foreground()` and `background()` yourself.
 | `screen(_:previous:)` | A `screen.view`. `previous` defaults to the screen named by the last call |
 | `dimensions:`, `setDimensions(_:)` | Up to ten lowercase keys describing the screen — `section`, `variant` — never an identifier (keys like `email` or `user_id` are refused) |
 | `consent(true)` | The user agreed to be recognised across launches: a random install ID is minted, kept in `UserDefaults` and sent with every later hit. `consent(false)` deletes it. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
-| `identify(_:)` | Links later hits to your own user ID, and marks them logged in. Stores nothing on the device. `identify("")` clears it |
+| `userId:` | Your own ID for the signed-in user, when you know it at launch. Links every hit to them, `app.open` included, and marks it logged in. Stores nothing on the device |
+| `identify(_:)` | The same for a sign-in that happens later |
+| `clearIdentity()` | Forgets the user ID, at sign-out |
 | `flush()`, `stop()` | Send now; stop recording and send what is queued |
 
 Each hit carries the screen, a random session ID (a new one after 30 minutes in

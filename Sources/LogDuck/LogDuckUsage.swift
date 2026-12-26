@@ -122,12 +122,16 @@ public final class LogDuckUsage: @unchecked Sendable {
     ///   - baseURL: Override only for a self-hosted deployment or in tests.
     ///   - dimensions: Attached to every hit: at most ten lowercase keys with
     ///     string values of at most 256 characters. Never an identifier.
+    ///   - userId: Your own ID for the signed-in user, when you know it at
+    ///     launch: every hit is linked to it, `app.open` included. For a
+    ///     sign-in that happens later, use ``identify(_:)``.
     ///   - transport: Swap the HTTP layer, mainly for tests.
     ///   - logger: Where warnings go.
     public convenience init(
         key: String,
         baseURL: URL = LogDuckOptions.defaultBaseURL,
         dimensions: [String: String] = [:],
+        userId: String? = nil,
         transport: LogDuckTransport? = nil,
         logger: LogDuckLogger = PrintLogger()
     ) {
@@ -135,6 +139,7 @@ public final class LogDuckUsage: @unchecked Sendable {
             key: key,
             baseURL: baseURL,
             dimensions: dimensions,
+            userId: userId,
             transport: transport,
             logger: logger,
             defaults: .standard,
@@ -150,6 +155,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         key: String,
         baseURL: URL,
         dimensions: [String: String],
+        userId: String? = nil,
         transport: LogDuckTransport?,
         logger: LogDuckLogger,
         defaults: UserDefaults,
@@ -176,6 +182,7 @@ public final class LogDuckUsage: @unchecked Sendable {
 
         if self.key.isEmpty { warn("no key configured - every request will be refused") }
         self.dimensions = cleanDimensions(dimensions)
+        self.userId = Self.cleanUserId(userId)
         // Present only if consent was granted in an earlier launch.
         self.installId = defaults.string(forKey: Self.installIdKey).map { Self.clipped($0, to: Self.installIdMax) }
         self.queue = loadQueue()
@@ -309,10 +316,23 @@ public final class LogDuckUsage: @unchecked Sendable {
     }
 
     /// Links later hits to your own user ID and marks them logged in. Stores
-    /// nothing on the device. An empty string clears it.
+    /// nothing on the device. When the user is known at launch, pass `userId`
+    /// to the initializer instead.
     public func identify(_ userId: String) {
-        let trimmed = Self.clipped(userId.trimmingCharacters(in: .whitespacesAndNewlines), to: Self.userIdMax)
-        locked { self.userId = trimmed.isEmpty ? nil : trimmed }
+        let cleaned = Self.cleanUserId(userId)
+        locked { self.userId = cleaned }
+    }
+
+    /// Forgets the user ID, at sign-out: later hits are no longer linked to
+    /// it. The install ID is separate; `consent(false)` deletes that.
+    public func clearIdentity() {
+        locked { self.userId = nil }
+    }
+
+    /// Trimmed and cut to the server's limit; `nil` when nothing is left.
+    private static func cleanUserId(_ userId: String?) -> String? {
+        let trimmed = clipped((userId ?? "").trimmingCharacters(in: .whitespacesAndNewlines), to: userIdMax)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     /// Replaces the dimensions attached to every later hit.

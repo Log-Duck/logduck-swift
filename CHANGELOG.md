@@ -11,6 +11,7 @@ The first beta. Until 1.1.0, a new minor version may contain breaking changes; t
 
 ### Added
 - `userId` on an event: the end user who acted, with the client's `userId` as the default for events that set none.
+- `LogDuckUsage`: a `userId` parameter, so `app.open` is linked to the user too, and `clearIdentity()` for sign-out.
 - Where the end user is: `userIp`, `userCountry`, `userRegion`, `userCity`, `userLatitude` and `userLongitude`.
 - `LogDuckError.code`: the server's `error.code` (`VALIDATION_ERROR`,
   `RATE_LIMIT_ERROR`, `EVENT_CAP_EXCEEDED`, `PAYLOAD_TOO_LARGE`, …).
