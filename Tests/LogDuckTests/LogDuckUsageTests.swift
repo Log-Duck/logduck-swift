@@ -135,7 +135,7 @@ final class LogDuckUsageTests: XCTestCase {
         XCTAssertEqual(hit["type"] as? String, "screen.view")
         XCTAssertEqual(hit["screen"] as? String, "Home")
         XCTAssertEqual(hit["time"] as? String, "2026-09-21T14:13:20.000Z")
-        XCTAssertEqual(hit["platform"] as? String, "ios")
+        XCTAssertEqual(hit["platform"] as? String, HitPlatform.current)
         XCTAssertEqual(hit["host"] as? String, Bundle.main.bundleIdentifier ?? "app")
         XCTAssertTrue(isHex32(hit["sessionid"]))
         XCTAssertEqual(hit["sdkversion"] as? String, logDuckSDKVersion)

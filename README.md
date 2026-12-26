@@ -310,8 +310,9 @@ watchOS and Linux call `open()`, `foreground()` and `background()` yourself.
 | `flush()`, `stop()` | Send now; stop recording and send what is queued |
 
 Each hit carries the screen, a random session ID (a new one after 30 minutes in
-the background), your bundle identifier, the app and OS versions and the SDK
-version. The server adds a country and a city from the address, and discards
+the background), your bundle identifier, the platform (`ios`, `ipados`, `macos`,
+`tvos`, `watchos`, `visionos` or `linux`; Mac Catalyst and iOS apps on a Mac count
+as `macos`), the app and OS versions and the SDK version. The server adds a country and a city from the address, and discards
 the address.
 
 Until `consent(true)`, nothing identifying is stored on the device. The SDK

@@ -19,6 +19,8 @@ The first beta. Until 1.1.0, a new minor version may contain breaking changes; t
 - visionOS is declared as a supported platform.
 
 ### Changed
+- `LogDuckUsage` reports the platform it runs on: `ios`, `ipados`, `macos`, `tvos`, `watchos`,
+  `visionos` or `linux`. Every hit said `ios` before.
 - An event type the server would refuse, such as `order-placed`, is refused before it is sent.
 - Error messages are the server's own when it sends one, with clearer defaults
   for 401, 403 and 413.

@@ -25,6 +25,10 @@ import Foundation
 /// and `app.background` are recorded for you. On macOS, watchOS and Linux,
 /// call ``open()``, ``foreground()`` and ``background()`` yourself.
 ///
+/// Each hit names the platform it came from: `ios`, `ipados`, `macos` (Mac
+/// Catalyst and iOS apps on a Mac included), `tvos`, `watchos`, `visionos` or
+/// `linux`.
+///
 /// Every method is safe to call from any thread and returns at once. Create one
 /// tracker per process and keep it for the life of the app.
 public final class LogDuckUsage: @unchecked Sendable {
@@ -345,7 +349,7 @@ public final class LogDuckUsage: @unchecked Sendable {
                 id: Self.newId(),
                 type: type,
                 time: iso8601String(from: now()),
-                platform: "ios",
+                platform: HitPlatform.current,
                 host: host,
                 sessionid: sessionId,
                 appversion: appVersion,
