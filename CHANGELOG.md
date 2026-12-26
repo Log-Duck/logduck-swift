@@ -10,6 +10,8 @@ is released by pushing its git tag.
 The first beta. Until 1.1.0, a new minor version may contain breaking changes; this file lists them. The higher-numbered versions below came before it. They were pre-launch, and their tags are being archived.
 
 ### Added
+- `userId` on an event: the end user who acted, with the client's `userId` as the default for events that set none.
+- Where the end user is: `userIp`, `userCountry`, `userRegion`, `userCity`, `userLatitude` and `userLongitude`.
 - `LogDuckError.code`: the server's `error.code` (`VALIDATION_ERROR`,
   `RATE_LIMIT_ERROR`, `EVENT_CAP_EXCEEDED`, `PAYLOAD_TOO_LARGE`, …).
 - A privacy manifest (`PrivacyInfo.xcprivacy`): `UserDefaults` reason `CA92.1`,
@@ -17,6 +19,7 @@ The first beta. Until 1.1.0, a new minor version may contain breaking changes; t
 - visionOS is declared as a supported platform.
 
 ### Changed
+- An event type the server would refuse, such as `order-placed`, is refused before it is sent.
 - Error messages are the server's own when it sends one, with clearer defaults
   for 401, 403 and 413.
 - A 429 with `EVENT_CAP_EXCEEDED` is never retried; `retryAfter` is the time to

@@ -48,6 +48,12 @@ public struct LogDuckOptions: Sendable {
     /// locally, as a configuration error.
     public var baseURL: URL
 
+    /// The user id for events that set none of their own (max 128), for an app
+    /// with one signed-in user. Change it with ``LogDuckClient/userId``. Leave
+    /// it unset on a server that handles several users, and set
+    /// ``LogDuckEvent/userId`` on each event instead.
+    public var userId: String?
+
     /// The LogDuck API.
     public static let defaultBaseURL = URL(string: "https://api.logduck.com")!
 
@@ -58,7 +64,8 @@ public struct LogDuckOptions: Sendable {
         retryEnabled: Bool = true,
         maxRetryDelay: TimeInterval = 10,
         timeout: TimeInterval = 30,
-        baseURL: URL = LogDuckOptions.defaultBaseURL
+        baseURL: URL = LogDuckOptions.defaultBaseURL,
+        userId: String? = nil
     ) {
         self.apiKey = apiKey
         self.source = source
@@ -67,6 +74,7 @@ public struct LogDuckOptions: Sendable {
         self.maxRetryDelay = maxRetryDelay
         self.timeout = timeout
         self.baseURL = baseURL
+        self.userId = userId
     }
 }
 

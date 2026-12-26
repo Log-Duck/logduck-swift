@@ -28,6 +28,15 @@ public final class LogDuckClient: Sendable {
     /// Why no request can be sent, or `nil`. Fixed at construction: options
     /// are a value, so they cannot change afterwards.
     private let configurationProblem: String?
+    private let defaultUserId: LockedUserId
+
+    /// The user id for later events that set none of their own: set it at
+    /// sign-in, and to `nil` at sign-out. Not for a server that handles several
+    /// users, where it would put one person's id on another's events.
+    public var userId: String? {
+        get { defaultUserId.value }
+        set { defaultUserId.value = newValue }
+    }
 
     public init(
         options: LogDuckOptions,
@@ -41,6 +50,7 @@ public final class LogDuckClient: Sendable {
         self.options = options
         self.transport = transport ?? URLSessionTransport(timeout: options.timeout)
         self.logger = logger
+        self.defaultUserId = LockedUserId(options.userId)
         self.configurationProblem = Self.apiKeyProblem(options.apiKey) ?? Self.baseURLProblem(options.baseURL)
 
         if let configurationProblem {
@@ -97,6 +107,11 @@ public final class LogDuckClient: Sendable {
             valid = false
         }
 
+        if (userId?.utf16.count ?? 0) > Limits.userId {
+            logger.warn("validation failed: default userId exceeds \(Limits.userId) characters")
+            valid = false
+        }
+
         if let problem = Self.baseURLProblem(options.baseURL) {
             logger.warn("validation failed: \(problem)")
             valid = false
@@ -122,7 +137,9 @@ public final class LogDuckClient: Sendable {
         if let problem = configurationProblem {
             return try fail(LogDuckError(problem, status: 400), "configuration invalid: \(problem)")
         }
-        if let problem = validate(event) {
+        // Read once: another thread may change the default during the send.
+        let defaultUserId = userId
+        if let problem = validate(event, defaultUserId: defaultUserId) {
             return try fail(LogDuckError(problem, status: 400), "validation failed: \(problem)")
         }
 
@@ -132,7 +149,7 @@ public final class LogDuckClient: Sendable {
             dataBytes = try event.data.map { try compactJSON($0).count } ?? 0
             // One key for the whole call, reused across retries: that is what
             // makes a retry safe, since the server deduplicates on it.
-            request = try buildRequest(for: event, idempotencyKey: Self.idempotencyKey())
+            request = try buildRequest(for: event, defaultUserId: defaultUserId, idempotencyKey: Self.idempotencyKey())
         } catch {
             // A non-finite Double is the usual cause: JSON has no NaN.
             return try fail(
@@ -188,6 +205,8 @@ public final class LogDuckClient: Sendable {
         static let sessionId = 256
         static let message = 500
         static let emoji = 10
+        static let userId = 128
+        static let placeName = 100
         /// Bytes, not code units: the server measures `data` as compact UTF-8
         /// JSON. 56 KiB of the 64 KiB body cap, leaving room for the rest.
         static let dataBytes = 56 * 1024
@@ -195,11 +214,14 @@ public final class LogDuckClient: Sendable {
         static let bodyBytes = 64 * 1024
     }
 
-    private func validate(_ event: LogDuckEvent) -> String? {
+    private func validate(_ event: LogDuckEvent, defaultUserId: String?) -> String? {
         if event.type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "type is required"
         }
         if event.type.utf16.count > Limits.type { return "type exceeds \(Limits.type) characters" }
+        if !Self.isValidType(event.type) {
+            return "type may contain only letters, digits, underscores and dots, and must start with a letter"
+        }
         if options.source.isEmpty { return "source is not configured" }
         if options.source.utf16.count > Limits.source {
             return "source exceeds \(Limits.source) characters"
@@ -216,10 +238,75 @@ public final class LogDuckClient: Sendable {
         if let emoji = event.emoji, emoji.utf16.count > Limits.emoji {
             return "emoji exceeds \(Limits.emoji) characters"
         }
+        if let userId = event.userId, userId.utf16.count > Limits.userId {
+            return "userId exceeds \(Limits.userId) characters"
+        }
+        if event.userId == nil, (defaultUserId?.utf16.count ?? 0) > Limits.userId {
+            return "default userId exceeds \(Limits.userId) characters"
+        }
+        return Self.locationProblem(event)
+    }
+
+    /// The server's rule, `^[a-z][a-z0-9_.]*$`, before it lowercases the type.
+    private static func isValidType(_ type: String) -> Bool {
+        guard let first = type.utf8.first, isLetter(first) else { return false }
+        return type.utf8.allSatisfy {
+            isLetter($0) || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0)
+                || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: ".")
+        }
+    }
+
+    private static func isLetter(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte)
+            || (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte)
+    }
+
+    /// What is wrong with where the event says its user is, or `nil`. The
+    /// server's rules.
+    private static func locationProblem(_ event: LogDuckEvent) -> String? {
+        // The format is left to the server: Foundation has no parser for it.
+        if let userIp = event.userIp, !hasVisibleCharacter(userIp) {
+            return "userIp must not be blank; leave it out instead"
+        }
+        if let country = event.userCountry, country.utf8.count != 2 || !country.utf8.allSatisfy(isLetter) {
+            return "userCountry must be a two-letter ISO 3166-1 code, e.g. \"NO\""
+        }
+        for (field, name) in [("userRegion", event.userRegion), ("userCity", event.userCity)] {
+            guard let name else { continue }
+            if !hasVisibleCharacter(name) { return "\(field) must not be blank; leave it out instead" }
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count > Limits.placeName {
+                return "\(field) exceeds \(Limits.placeName) characters"
+            }
+            if event.userCountry == nil { return "userCountry is required with \(field)" }
+        }
+        if (event.userLatitude == nil) != (event.userLongitude == nil) {
+            return "userLatitude and userLongitude must be set together"
+        }
+        // Written so that NaN fails too.
+        if let latitude = event.userLatitude, !(abs(latitude) <= 90) {
+            return "userLatitude must be between -90 and 90"
+        }
+        if let longitude = event.userLongitude, !(abs(longitude) <= 180) {
+            return "userLongitude must be between -180 and 180"
+        }
         return nil
     }
 
-    private func buildRequest(for event: LogDuckEvent, idempotencyKey: String) throws -> URLRequest {
+    /// A name with none looks empty, so the server refuses it.
+    private static func hasVisibleCharacter(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x200B...0x200D, 0x2060, 0xFEFF: return false
+            default: return !scalar.properties.isWhitespace
+            }
+        }
+    }
+
+    private func buildRequest(
+        for event: LogDuckEvent,
+        defaultUserId: String?,
+        idempotencyKey: String
+    ) throws -> URLRequest {
         var request = URLRequest(url: options.baseURL.appendingPathComponent("v1/events"))
         request.httpMethod = "POST"
         request.timeoutInterval = options.timeout
@@ -227,7 +314,9 @@ public final class LogDuckClient: Sendable {
         request.setValue(options.apiKey, forHTTPHeaderField: "X-API-Key")
         request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         request.setValue("LogDuck-Swift/\(logDuckSDKVersion)", forHTTPHeaderField: "User-Agent")
-        request.httpBody = try compactJSON(Payload(event: event, source: options.source))
+        request.httpBody = try compactJSON(
+            Payload(event: event, source: options.source, defaultUserId: defaultUserId)
+        )
         return request
     }
 
@@ -243,12 +332,19 @@ public final class LogDuckClient: Sendable {
         let time: String?
         let data: [String: JSONValue]?
         let emoji: String?
+        let userid: String?
+        let userip: String?
+        let usercountry: String?
+        let userregion: String?
+        let usercity: String?
+        let userlat: String?
+        let userlon: String?
 
         // The property name IS the wire name here, since Encodable uses it
         // verbatim. `sessionid` is lowercase because a CloudEvents extension
         // attribute name must be, and the server discards what it does not
         // recognise rather than erroring.
-        init(event: LogDuckEvent, source: String) {
+        init(event: LogDuckEvent, source: String, defaultUserId: String?) {
             self.type = event.type
             self.source = source
             self.subject = event.subject
@@ -257,6 +353,23 @@ public final class LogDuckClient: Sendable {
             self.time = event.time.map(iso8601String(from:))
             self.data = event.data
             self.emoji = event.emoji
+            // Nil falls back to the default; empty is how an event says it has
+            // no user.
+            let userId = event.userId ?? defaultUserId
+            self.userid = userId?.isEmpty == true ? nil : userId
+            self.userip = event.userIp
+            self.usercountry = event.userCountry
+            self.userregion = event.userRegion
+            self.usercity = event.userCity
+            self.userlat = event.userLatitude.map(Self.coordinate)
+            self.userlon = event.userLongitude.map(Self.coordinate)
+        }
+
+        /// Two decimals, about 1 km: what the server keeps. Rounding here means
+        /// an exact position never leaves the app. A string because CloudEvents
+        /// has no decimal type.
+        private static func coordinate(_ degrees: Double) -> String {
+            String(format: "%.2f", degrees)
         }
     }
 
@@ -413,6 +526,27 @@ func performAttempt(
         }
     } onCancel: {
         race.finish(.failure(CancellationError()))
+    }
+}
+
+/// The default user id, which the app may change from any thread.
+private final class LockedUserId: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: String?
+
+    init(_ value: String?) { stored = value }
+
+    var value: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            stored = newValue
+        }
     }
 }
 

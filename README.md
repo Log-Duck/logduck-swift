@@ -70,7 +70,8 @@ let logduck = LogDuckClient(
         retryEnabled: true,                     // optional, default true  — retry once on 5xx, network errors and 429
         maxRetryDelay: 10,                      // optional, default 10    — longest wait for a 429's Retry-After, seconds
         timeout: 30,                            // optional, default 30    — longest one attempt may take, seconds
-        baseURL: URL(string: "https://api.logduck.com")!  // optional — https only; http just for localhost
+        baseURL: URL(string: "https://api.logduck.com")!, // optional — https only; http just for localhost
+        userId: nil                             // optional — user id for events without one, see The end user
     )
     // transport: URLSessionTransport(),        // optional — swap the HTTP layer, mainly for tests
     // logger: PrintLogger()                    // optional, default PrintLogger — see Logging below
@@ -79,12 +80,13 @@ let logduck = LogDuckClient(
 try await logduck.send(
     LogDuckEvent(
         type: "order.placed",                   // required — max 100 chars, naming rule below
-        subject: "order_9127",                  // optional — what the event is about, max 500 chars
+        subject: "order_9127",                  // optional — what it happened to, max 500 chars
         sessionId: "sess_8f21c",                // optional — groups related events, max 256 chars
         message: "Order placed on the Pro plan", // optional — the push notification body, max 500 chars
         time: Date(),                           // optional — defaults to when the server received it
         data: ["total": 4999, "currency": "NOK"], // optional — see JSONValue below, max 56 KiB as JSON
-        emoji: "🛒"                              // optional — shown next to the event, max 10 chars
+        emoji: "🛒",                             // optional — shown next to the event, max 10 chars
+        userId: "user_42"                       // optional — who did it, max 128 chars; more under The end user
     )
 )
 ```
@@ -121,10 +123,10 @@ extension attribute name must be lowercase alphanumeric — so `sessionId` goes
 out as `sessionid`. The SDK maps it for you; you only need this when comparing
 against the raw HTTP API.
 
-**Naming `type`:** the server lowercases it and requires `^[a-z][a-z0-9_.]*$` —
-letters, digits, `_` and `.`, starting with a letter. So `order.placed` and
-`user.signup_completed` are fine; `order-placed` is rejected with a 400. Dots
-are the conventional separator.
+**Naming `type`:** letters, digits, `_` and `.`, starting with a letter. So
+`order.placed` and `user.signup_completed` are fine; `order-placed` is refused
+before it is sent. The server lowercases the type. Dots are the conventional
+separator.
 
 ### Why `JSONValue` and not `[String: Any]`
 
@@ -136,6 +138,26 @@ protocols, so a payload still reads like the JSON it becomes:
 ```swift
 data: ["total": 4999, "currency": "NOK", "gift": false, "tags": ["new", "eu"]]
 ```
+
+## The end user
+
+An event can say who acted and where they are:
+
+```swift
+logduck.userId = "user_42"    // at sign-in; nil at sign-out
+
+try? await logduck.send(LogDuckEvent(type: "order.placed", subject: "order_9127"))
+```
+
+**`userId`** is your own id for the person who acted; `subject` is what it happened to. Use an opaque id, not an email address. The client's `userId`, also an option, applies to every event that sets none of its own. An event's own `userId` wins, and an empty one sends no user id. On a server that handles several users, leave the default unset and set it on each event. It is separate from `LogDuckUsage`'s `identify`.
+
+**Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
+
+- `userIp`: the user's address, for example from `X-Forwarded-For`. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
+- `userCountry` (two-letter code), with `userRegion` and `userCity` by name. Add the region when the city's name is not unique in its country.
+- `userLatitude` and `userLongitude`, together. They are rounded to 2 decimals, about 1 km, before they are sent.
+
+If you set any of the last two, `userIp` is ignored.
 
 ## Errors
 
