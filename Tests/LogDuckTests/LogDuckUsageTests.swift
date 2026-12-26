@@ -79,9 +79,9 @@ final class LogDuckUsageTests: XCTestCase {
         let clock = self.clock
         return LogDuckUsage(
             key: "ld_client_key",
-            baseURL: LogDuckOptions.defaultBaseURL,
-            dimensions: dimensions,
             userId: userId,
+            dimensions: dimensions,
+            baseURL: URL(string: "https://api.logduck.com")!,
             transport: transport,
             logger: logger,
             defaults: defaults,
@@ -574,8 +574,8 @@ extension LogDuckUsageTests {
         let clock = self.clock
         let usage = LogDuckUsage(
             key: "ld_client_key",
-            baseURL: LogDuckOptions.defaultBaseURL,
             dimensions: [:],
+            baseURL: URL(string: "https://api.logduck.com")!,
             transport: transport,
             logger: SilentLogger(),
             defaults: defaults,
@@ -615,8 +615,8 @@ extension LogDuckUsageTests {
         let clock = self.clock
         return LogDuckUsage(
             key: "ld_client_key",
-            baseURL: LogDuckOptions.defaultBaseURL,
             dimensions: [:],
+            baseURL: URL(string: "https://api.logduck.com")!,
             transport: transport,
             logger: SilentLogger(),
             defaults: defaults,

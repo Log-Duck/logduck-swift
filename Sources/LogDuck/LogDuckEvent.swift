@@ -106,11 +106,6 @@ public struct LogDuckResponse: Sendable, Decodable {
     public let success: Bool
     public let eventId: String
     public let time: String
-
-    /// Top-level fields the server did not recognise and stored the event
-    /// without, or `nil` when there were none. The client logs a warning the
-    /// first time it sees any.
-    public let ignoredFields: [String]?
 }
 
 /// Any value that survives a round trip through JSON.

@@ -33,9 +33,7 @@ the event.
 ```swift
 import LogDuck
 
-let logduck = LogDuckClient(
-    options: LogDuckOptions(apiKey: "ld_your_key_here", source: "ios-app")
-)
+let logduck = LogDuckClient(apiKey: "ld_your_key_here", source: "ios-app")
 
 try await logduck.send(LogDuckEvent(type: "order.placed"))
 ```
@@ -63,18 +61,16 @@ get by omitting each one.
 import LogDuck
 
 let logduck = LogDuckClient(
-    options: LogDuckOptions(
-        apiKey: "ld_your_key_here",             // required — your key, starts with `ld_`
-        source: "ios-app",                      // required — which app sent this, max 200 chars
-        throwOnError: false,                    // optional, default false — true throws instead of returning nil
-        retryEnabled: true,                     // optional, default true  — retry once on 5xx, network errors and 429
-        maxRetryDelay: 10,                      // optional, default 10    — longest wait for a 429's Retry-After, seconds
-        timeout: 30,                            // optional, default 30    — longest one attempt may take, seconds
-        baseURL: URL(string: "https://api.logduck.com")!, // optional — https only; http just for localhost
-        userId: nil                             // optional — user id for events without one, see The end user
-    )
-    // transport: URLSessionTransport(),        // optional — swap the HTTP layer, mainly for tests
-    // logger: PrintLogger()                    // optional, default PrintLogger — see Logging below
+    apiKey: "ld_your_key_here",                        // required — your key, starts with `ld_`
+    source: "ios-app",                                 // required — which app sent this, max 200 chars
+    userId: nil,                                       // optional — user id for events without one, see The end user
+    throwOnError: false,                               // optional — true throws instead of returning nil
+    retryEnabled: true,                                // optional — retry once on 5xx, network errors and 429
+    maxRetryDelay: 10,                                 // optional — longest wait for a 429's Retry-After, seconds
+    timeout: 30,                                       // optional — longest one attempt may take, seconds
+    baseURL: URL(string: "https://api.logduck.com")!,  // optional — https only; http just for localhost
+    transport: nil,                                    // optional — swap the HTTP layer, mainly for tests
+    logger: PrintLogger()                              // optional — see Logging below
 )
 
 try await logduck.send(
@@ -105,11 +101,6 @@ holds a control character, or a `baseURL` that is not https (plain http is
 allowed for `localhost`, `127.0.0.1` and `::1`), is a configuration error:
 `validateConfiguration()` reports it, and every `send` fails locally without
 making a request.
-
-If the server stored the event without some top-level fields because it did not
-recognise them, the response lists them in `ignoredFields` and the client logs
-a warning the first time. From this SDK that means it and the server disagree
-on a field name: update the SDK.
 
 One client is enough for a process. It is `Sendable`, so it can be held in a
 `let` and used from any actor.
@@ -181,11 +172,9 @@ import Foundation
 import LogDuck
 
 let logduck = LogDuckClient(
-    options: LogDuckOptions(
-        apiKey: "ld_your_key_here",
-        source: "ios-app",
-        throwOnError: true      // required, or the catch below never fires
-    )
+    apiKey: "ld_your_key_here",
+    source: "ios-app",
+    throwOnError: true      // required, or the catch below never fires
 )
 
 // Your own queue — the SDK does not provide one.
@@ -381,7 +370,8 @@ struct OSLogLogger: LogDuckLogger {
 }
 
 let logduck = LogDuckClient(
-    options: LogDuckOptions(apiKey: "ld_your_key_here", source: "ios-app"),
+    apiKey: "ld_your_key_here",
+    source: "ios-app",
     logger: OSLogLogger()
 )
 ```
@@ -404,10 +394,7 @@ struct StubTransport: LogDuckTransport {
     }
 }
 
-let logduck = LogDuckClient(
-    options: LogDuckOptions(apiKey: "ld_test", source: "tests"),
-    transport: StubTransport()
-)
+let logduck = LogDuckClient(apiKey: "ld_test", source: "tests", transport: StubTransport())
 ```
 
 ## Development

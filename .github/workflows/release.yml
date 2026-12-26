@@ -87,8 +87,7 @@ jobs:
           // Touch the public surface a consumer actually depends on. If any of
           // this stopped being public, the build fails here rather than in
           // someone else's app.
-          let options = LogDuckOptions(apiKey: "ld_x", source: "consumer")
-          let client = LogDuckClient(options: options)
+          let client = LogDuckClient(apiKey: "ld_x", source: "consumer")
           _ = client.validateConfiguration()
           _ = LogDuckEvent(type: "smoke.test", data: ["ok": true])
           EOF

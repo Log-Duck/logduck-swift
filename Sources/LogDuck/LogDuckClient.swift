@@ -16,17 +16,22 @@ public protocol LogDuckTransport: Sendable {
 /// Sends events to LogDuck.
 ///
 /// ```swift
-/// let logduck = LogDuckClient(options: .init(apiKey: "ld_...", source: "ios-app"))
+/// let logduck = LogDuckClient(apiKey: "ld_...", source: "ios-app")
 /// try? await logduck.send(LogDuckEvent(type: "user.signup", subject: "user_42"))
 /// ```
 ///
 /// One instance is enough for a process — it holds no per-request state.
 public final class LogDuckClient: Sendable {
-    private let options: LogDuckOptions
+    private let apiKey: String
+    private let source: String
+    private let throwOnError: Bool
+    private let retryEnabled: Bool
+    private let maxRetryDelay: TimeInterval
+    private let timeout: TimeInterval
+    private let baseURL: URL
     private let transport: LogDuckTransport
     private let logger: LogDuckLogger
-    /// Why no request can be sent, or `nil`. Fixed at construction: options
-    /// are a value, so they cannot change afterwards.
+    /// Why no request can be sent, or `nil`.
     private let configurationProblem: String?
     private let defaultUserId: LockedUserId
 
@@ -38,25 +43,67 @@ public final class LogDuckClient: Sendable {
         set { defaultUserId.value = newValue }
     }
 
+    /// Creates the client. Only `apiKey` and `source` are required.
+    ///
+    /// - Parameters:
+    ///   - apiKey: Your LogDuck API key; it starts with `ld_`. Surrounding
+    ///     whitespace is trimmed. An empty key, or one with a control
+    ///     character, makes every send fail without a request.
+    ///   - source: The app or service sending events (max 200), attached to
+    ///     every event.
+    ///   - userId: The user id for events that set none of their own (max
+    ///     128), for an app with one signed-in user. Change it with
+    ///     ``userId``. Leave it unset on a server that handles several users,
+    ///     and set ``LogDuckEvent/userId`` on each event instead.
+    ///   - throwOnError: When false, errors are logged and ``send(_:)``
+    ///     returns `nil`; when true they are thrown as ``LogDuckError``. Off by
+    ///     default because a logging SDK that throws can take down the code it
+    ///     was only meant to observe.
+    ///   - retryEnabled: Retry once on a 5xx, a network error or a rate limit.
+    ///   - maxRetryDelay: The longest to wait, in seconds, before retrying a
+    ///     rate-limited (429) request. The server may ask for up to 60; past
+    ///     this cap the client gives up at once, and the failure carries
+    ///     ``LogDuckError/retryAfter`` so the event can be queued.
+    ///   - timeout: The longest one attempt may take, start to finish, in
+    ///     seconds. A send never blocks longer than `timeout + maxRetryDelay`,
+    ///     retry included, whatever the transport. Zero or infinity means no
+    ///     limit.
+    ///   - baseURL: Override only for a self-hosted deployment or in tests.
+    ///     An absolute `https` URL; plain `http` only for `localhost`,
+    ///     `127.0.0.1` and `::1`. Anything else makes every send fail without a
+    ///     request.
+    ///   - transport: Swap the HTTP layer, mainly for tests.
+    ///   - logger: Where warnings go.
     public init(
-        options: LogDuckOptions,
+        apiKey: String,
+        source: String,
+        userId: String? = nil,
+        throwOnError: Bool = false,
+        retryEnabled: Bool = true,
+        maxRetryDelay: TimeInterval = 10,
+        timeout: TimeInterval = 30,
+        baseURL: URL = URL(string: "https://api.logduck.com")!,
         transport: LogDuckTransport? = nil,
         logger: LogDuckLogger = PrintLogger()
     ) {
-        var options = options
         // A key pasted from a dashboard or read from a file often carries a
         // newline, which no header can hold.
-        options.apiKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.options = options
-        self.transport = transport ?? URLSessionTransport(timeout: options.timeout)
+        self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.source = source
+        self.throwOnError = throwOnError
+        self.retryEnabled = retryEnabled
+        self.maxRetryDelay = maxRetryDelay
+        self.timeout = timeout
+        self.baseURL = baseURL
+        self.transport = transport ?? URLSessionTransport(timeout: timeout)
         self.logger = logger
-        self.defaultUserId = LockedUserId(options.userId)
-        self.configurationProblem = Self.apiKeyProblem(options.apiKey) ?? Self.baseURLProblem(options.baseURL)
+        self.defaultUserId = LockedUserId(userId)
+        self.configurationProblem = Self.apiKeyProblem(self.apiKey) ?? Self.baseURLProblem(baseURL)
 
         if let configurationProblem {
             logger.warn("\(configurationProblem) - all requests will fail")
         }
-        if options.source.isEmpty {
+        if source.isEmpty {
             logger.warn("source is not configured - all requests will fail")
         }
     }
@@ -91,18 +138,18 @@ public final class LogDuckClient: Sendable {
     public func validateConfiguration() -> Bool {
         var valid = true
 
-        if let problem = Self.apiKeyProblem(options.apiKey) {
+        if let problem = Self.apiKeyProblem(apiKey) {
             logger.warn("validation failed: \(problem)")
             valid = false
-        } else if !options.apiKey.hasPrefix("ld_") {
+        } else if !apiKey.hasPrefix("ld_") {
             logger.warn("validation failed: API key must start with 'ld_'")
             valid = false
         }
 
-        if options.source.isEmpty {
+        if source.isEmpty {
             logger.warn("validation failed: source is not configured")
             valid = false
-        } else if options.source.utf16.count > Limits.source {
+        } else if source.utf16.count > Limits.source {
             logger.warn("validation failed: source exceeds \(Limits.source) characters")
             valid = false
         }
@@ -112,7 +159,7 @@ public final class LogDuckClient: Sendable {
             valid = false
         }
 
-        if let problem = Self.baseURLProblem(options.baseURL) {
+        if let problem = Self.baseURLProblem(baseURL) {
             logger.warn("validation failed: \(problem)")
             valid = false
         }
@@ -125,8 +172,8 @@ public final class LogDuckClient: Sendable {
     /// Sends one event.
     ///
     /// Returns the created event, or `nil` when the send failed and
-    /// ``LogDuckOptions/throwOnError`` is off (the default). Throws a
-    /// ``LogDuckError`` only when that option is on.
+    /// `throwOnError` is off (the default). Throws a ``LogDuckError`` only
+    /// when that option is on.
     ///
     /// Cancelling the calling task is the exception: it stops the request in
     /// flight or the wait before a retry, and `send` throws `CancellationError`
@@ -178,9 +225,9 @@ public final class LogDuckClient: Sendable {
         let outcome = try await performWithRetry(
             request,
             transport: transport,
-            maxAttempts: options.retryEnabled ? 2 : 1,
-            timeout: options.timeout,
-            maxRetryDelay: options.maxRetryDelay,
+            maxAttempts: retryEnabled ? 2 : 1,
+            timeout: timeout,
+            maxRetryDelay: maxRetryDelay,
             logger: logger
         )
 
@@ -222,8 +269,8 @@ public final class LogDuckClient: Sendable {
         if !Self.isValidType(event.type) {
             return "type may contain only letters, digits, underscores and dots, and must start with a letter"
         }
-        if options.source.isEmpty { return "source is not configured" }
-        if options.source.utf16.count > Limits.source {
+        if source.isEmpty { return "source is not configured" }
+        if source.utf16.count > Limits.source {
             return "source exceeds \(Limits.source) characters"
         }
         if let subject = event.subject, subject.utf16.count > Limits.subject {
@@ -307,15 +354,15 @@ public final class LogDuckClient: Sendable {
         defaultUserId: String?,
         idempotencyKey: String
     ) throws -> URLRequest {
-        var request = URLRequest(url: options.baseURL.appendingPathComponent("v1/events"))
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/events"))
         request.httpMethod = "POST"
-        request.timeoutInterval = options.timeout
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(options.apiKey, forHTTPHeaderField: "X-API-Key")
+        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
         request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         request.setValue("LogDuck-Swift/\(logDuckSDKVersion)", forHTTPHeaderField: "User-Agent")
         request.httpBody = try compactJSON(
-            Payload(event: event, source: options.source, defaultUserId: defaultUserId)
+            Payload(event: event, source: source, defaultUserId: defaultUserId)
         )
         return request
     }
@@ -382,30 +429,19 @@ public final class LogDuckClient: Sendable {
     // MARK: - Outcomes
 
     private func decode(_ data: Data) throws -> LogDuckResponse? {
-        let response: LogDuckResponse
         do {
-            response = try JSONDecoder().decode(LogDuckResponse.self, from: data)
+            return try JSONDecoder().decode(LogDuckResponse.self, from: data)
         } catch {
             return try fail(
                 LogDuckError("Failed to decode response: \(error)", status: 200),
                 "event failed: could not decode response"
             )
         }
-        // The server strips a field it does not know rather than refusing the
-        // event. This SDK sends only fields it knows, so this means the two
-        // disagree on a name — the failure that once lost session grouping
-        // for days. Once per process: it is the same every time.
-        if let ignored = response.ignoredFields, !ignored.isEmpty, ignoredFieldsWarning.first() {
-            logger.warn(
-                "the server ignored fields this SDK sent: \(ignored.joined(separator: ", ")) - update the SDK"
-            )
-        }
-        return response
     }
 
     /// Throw or warn-and-return-nil, depending on `throwOnError`.
     private func fail(_ error: LogDuckError, _ warning: String) throws -> LogDuckResponse? {
-        if options.throwOnError { throw error }
+        if throwOnError { throw error }
         logger.warn(warning)
         return nil
     }
@@ -651,7 +687,7 @@ public struct URLSessionTransport: LogDuckTransport {
     }
 
     /// Uses `session` as it is, timeouts and redirect handling included.
-    public init(session: URLSession) {
+    init(session: URLSession) {
         self.session = session
     }
 
@@ -725,23 +761,6 @@ private final class CancellableTask: @unchecked Sendable {
         task?.cancel()
     }
 }
-
-/// Answers `true` once, then `false` for ever: a warning that is the same
-/// every time is logged once per process.
-final class Once: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-
-    func first() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
-    }
-}
-
-let ignoredFieldsWarning = Once()
 
 /// JSON as the server's `JSON.stringify` writes it: no whitespace, and `/` left
 /// unescaped (Foundation writes `\/` by default), so a byte count here matches

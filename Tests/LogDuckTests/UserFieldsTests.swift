@@ -6,8 +6,7 @@ import XCTest
 final class UserFieldsTests: XCTestCase {
     private func makeClient(_ transport: FakeTransport, userId: String? = nil) -> LogDuckClient {
         LogDuckClient(
-            options: LogDuckOptions(
-                apiKey: "ld_test_key", source: "test-suite", throwOnError: true, userId: userId),
+            apiKey: "ld_test_key", source: "test-suite", userId: userId, throwOnError: true,
             transport: transport,
             logger: SilentLogger()
         )

@@ -119,27 +119,27 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// - Parameters:
     ///   - key: A **client** key (`ld_...`) with "allow requests without an
     ///     origin" switched on in the dashboard. A server key is refused.
-    ///   - baseURL: Override only for a self-hosted deployment or in tests.
-    ///   - dimensions: Attached to every hit: at most ten lowercase keys with
-    ///     string values of at most 256 characters. Never an identifier.
     ///   - userId: Your own ID for the signed-in user, when you know it at
     ///     launch: every hit is linked to it, `app.open` included. For a
     ///     sign-in that happens later, use ``identify(_:)``.
+    ///   - dimensions: Attached to every hit: at most ten lowercase keys with
+    ///     string values of at most 256 characters. Never an identifier.
+    ///   - baseURL: Override only for a self-hosted deployment or in tests.
     ///   - transport: Swap the HTTP layer, mainly for tests.
     ///   - logger: Where warnings go.
     public convenience init(
         key: String,
-        baseURL: URL = LogDuckOptions.defaultBaseURL,
-        dimensions: [String: String] = [:],
         userId: String? = nil,
+        dimensions: [String: String] = [:],
+        baseURL: URL = URL(string: "https://api.logduck.com")!,
         transport: LogDuckTransport? = nil,
         logger: LogDuckLogger = PrintLogger()
     ) {
         self.init(
             key: key,
-            baseURL: baseURL,
-            dimensions: dimensions,
             userId: userId,
+            dimensions: dimensions,
+            baseURL: baseURL,
             transport: transport,
             logger: logger,
             defaults: .standard,
@@ -153,9 +153,9 @@ public final class LogDuckUsage: @unchecked Sendable {
 
     init(
         key: String,
-        baseURL: URL,
-        dimensions: [String: String],
         userId: String? = nil,
+        dimensions: [String: String],
+        baseURL: URL,
         transport: LogDuckTransport?,
         logger: LogDuckLogger,
         defaults: UserDefaults,
@@ -654,7 +654,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         /// `applicationState` is main-thread only. Created on the main thread,
         /// as in `didFinishLaunching`, it is read at once; elsewhere the check
         /// hops to the main thread. An app extension has no `UIApplication`,
-        /// and records `app.open` as before.
+        /// and records `app.open`.
         private func openUnlessLaunchedInBackground() {
             let decide: @MainActor @Sendable () -> Void = { [weak self] in
                 guard let self else { return }
@@ -878,23 +878,6 @@ struct Hit: Codable, Sendable, Equatable {
     var installid: String?
     var userid: String?
     var loggedin: Bool?
-
-    init(
-        id: String, type: String, time: String, platform: String, host: String,
-        sessionid: String, appversion: String?, osversion: String, sdkversion: String,
-        samplerate: Int
-    ) {
-        self.id = id
-        self.type = type
-        self.time = time
-        self.platform = platform
-        self.host = host
-        self.sessionid = sessionid
-        self.appversion = appversion
-        self.osversion = osversion
-        self.sdkversion = sdkversion
-        self.samplerate = samplerate
-    }
 }
 
 /// The request body. The key travels in the body, as it does from a browser's

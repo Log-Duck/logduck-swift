@@ -13,7 +13,7 @@ final class CancellationTests: XCTestCase {
 
     private func makeClient(_ transport: LogDuckTransport, throwOnError: Bool = false) -> LogDuckClient {
         LogDuckClient(
-            options: LogDuckOptions(apiKey: "ld_test_key", source: "tests", throwOnError: throwOnError),
+            apiKey: "ld_test_key", source: "tests", throwOnError: throwOnError,
             transport: transport,
             logger: SilentLogger()
         )

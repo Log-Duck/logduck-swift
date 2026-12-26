@@ -1,6 +1,6 @@
 import Foundation
 
-/// Thrown when a request fails and ``LogDuckOptions/throwOnError`` is enabled.
+/// Thrown when a request fails and the client's `throwOnError` is on.
 ///
 /// When it is not (the default), the same value is passed to the configured
 /// logger so the detail is still available.

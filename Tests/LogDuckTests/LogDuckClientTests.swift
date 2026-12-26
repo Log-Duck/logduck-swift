@@ -94,14 +94,12 @@ final class LogDuckClientTests: XCTestCase {
         source: String = "test-suite"
     ) -> LogDuckClient {
         LogDuckClient(
-            options: LogDuckOptions(
-                apiKey: "ld_test_key",
-                source: source,
-                throwOnError: throwOnError,
-                retryEnabled: retryEnabled,
-                // Zero by default so a rate-limit retry does not actually sleep.
-                maxRetryDelay: maxRetryDelay
-            ),
+            apiKey: "ld_test_key",
+            source: source,
+            throwOnError: throwOnError,
+            retryEnabled: retryEnabled,
+            // Zero by default so a rate-limit retry does not actually sleep.
+            maxRetryDelay: maxRetryDelay,
             transport: transport,
             logger: SilentLogger()
         )
@@ -305,7 +303,7 @@ final class LogDuckClientTests: XCTestCase {
 
     func testValidateConfigurationCountsSourceInUTF16CodeUnits() {
         let client = LogDuckClient(
-            options: LogDuckOptions(apiKey: "ld_x", source: String(repeating: "😀", count: 101)),
+            apiKey: "ld_x", source: String(repeating: "😀", count: 101),
             transport: FakeTransport([.ok()]),
             logger: SilentLogger()
         )
@@ -361,7 +359,7 @@ final class LogDuckClientTests: XCTestCase {
 
     func testFlagsAnAPIKeyWithoutTheLdPrefix() {
         let client = LogDuckClient(
-            options: LogDuckOptions(apiKey: "oops", source: "s"),
+            apiKey: "oops", source: "s",
             transport: FakeTransport([.ok()]),
             logger: SilentLogger()
         )
@@ -514,20 +512,18 @@ final class LogDuckClientTests: XCTestCase {
     }
 }
 
-// MARK: - Configuration, body size, redirects, ignored fields
+// MARK: - Configuration, body size, redirects
 
 extension LogDuckClientTests {
     private func client(
         _ transport: FakeTransport,
         apiKey: String = "ld_test_key",
-        baseURL: URL = LogDuckOptions.defaultBaseURL,
+        baseURL: URL = URL(string: "https://api.logduck.com")!,
         logger: LogDuckLogger = SilentLogger(),
         throwOnError: Bool = true
     ) -> LogDuckClient {
         LogDuckClient(
-            options: LogDuckOptions(
-                apiKey: apiKey, source: "tests", throwOnError: throwOnError, maxRetryDelay: 0, baseURL: baseURL
-            ),
+            apiKey: apiKey, source: "tests", throwOnError: throwOnError, maxRetryDelay: 0, baseURL: baseURL,
             transport: transport,
             logger: logger
         )
@@ -604,7 +600,7 @@ extension LogDuckClientTests {
         let transport = FakeTransport([.ok()])
         func controls(_ count: Int) -> String { String(repeating: "\u{1}", count: count) }
         let client = LogDuckClient(
-            options: LogDuckOptions(apiKey: "ld_test_key", source: controls(200), throwOnError: true),
+            apiKey: "ld_test_key", source: controls(200), throwOnError: true,
             transport: transport,
             logger: SilentLogger()
         )
@@ -631,25 +627,5 @@ extension LogDuckClientTests {
             XCTAssertEqual(error?.status, status)
             XCTAssertEqual(transport.callCount, 1, "\(status) must not be retried")
         }
-    }
-
-    func testSurfacesIgnoredFieldsAndWarnsOnce() async throws {
-        let body = #"{"success":true,"eventId":"e","time":"t","ignoredFields":["sessionId","usercountr"]}"#
-        let transport = FakeTransport([FakeTransport.Reply(status: 200, body: body, headers: [:], error: nil)])
-        let logger = RecordingLogger()
-        let client = self.client(transport, logger: logger)
-
-        let response = try await client.send(LogDuckEvent(type: "a.b"))
-        _ = try await client.send(LogDuckEvent(type: "a.b"))
-
-        XCTAssertEqual(response?.ignoredFields, ["sessionId", "usercountr"])
-        let warnings = logger.messages.filter { $0.contains("ignored fields") }
-        XCTAssertEqual(warnings.count, 1)
-        XCTAssertTrue(warnings.first?.contains("sessionId, usercountr") == true)
-    }
-
-    func testIgnoredFieldsIsNilWhenTheServerOmitsIt() async throws {
-        let response = try await client(FakeTransport([.ok()])).send(LogDuckEvent(type: "a.b"))
-        XCTAssertNil(response?.ignoredFields)
     }
 }

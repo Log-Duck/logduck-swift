@@ -54,13 +54,11 @@ final class SlowTransport: LogDuckTransport, @unchecked Sendable {
 final class TimeBudgetTests: XCTestCase {
     private func client(_ transport: LogDuckTransport, timeout: TimeInterval, maxRetryDelay: TimeInterval) -> LogDuckClient {
         LogDuckClient(
-            options: LogDuckOptions(
-                apiKey: "ld_test_key",
-                source: "tests",
-                throwOnError: true,
-                maxRetryDelay: maxRetryDelay,
-                timeout: timeout
-            ),
+            apiKey: "ld_test_key",
+            source: "tests",
+            throwOnError: true,
+            maxRetryDelay: maxRetryDelay,
+            timeout: timeout,
             transport: transport,
             logger: SilentLogger()
         )
