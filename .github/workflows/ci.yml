@@ -4,6 +4,12 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Nothing in this repo changes when a runner image or a Swift release does,
+  # so without a schedule a toolchain that breaks the package is found by the
+  # next contributor, or by a customer.
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,7 +22,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - run: swift --version
+      # The image's default Xcode lags the newest one it carries; consumers
+      # build with the newest.
+      - name: Select the newest Xcode
+        run: |
+          latest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$latest/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
       - run: swift build
       - run: swift test
 
@@ -26,33 +40,59 @@ jobs:
       - name: Build with complete concurrency checking
         run: swift build -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
 
+      - name: Build in the Swift 6 language mode
+        run: swift build -Xswiftc -swift-version -Xswiftc 6 -Xswiftc -warnings-as-errors
+
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: swift:6.0
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest toolchain the CI vouches for, and the newest image.
+        swift: ["6.0", "6.4"]
+    container: swift:${{ matrix.swift }}
     steps:
       - uses: actions/checkout@v6
 
       # This is the only job that compiles the FoundationNetworking branch —
       # on Linux, URLRequest and HTTPURLResponse live in a separate module and
       # allHeaderFields is case-sensitive.
+      - run: swift --version
       - run: swift build
       - run: swift test
 
-  ios:
+  apple-platforms:
     runs-on: macos-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        destination:
+          - generic/platform=iOS
+          - generic/platform=macOS,variant=Mac Catalyst
+          - generic/platform=tvOS
+          - generic/platform=visionOS
+          - generic/platform=watchOS
     steps:
       - uses: actions/checkout@v6
 
-      # `swift build` only ever builds for macOS, so nothing else here checks
-      # the iOS 13 floor the package advertises. An API introduced in iOS 15 —
-      # URLSession.data(for:) being the obvious trap — compiles fine on macOS
-      # and fails only for the consumer.
-      - name: Build for iOS
+      - name: Select the newest Xcode
         run: |
-          xcodebuild build \
+          latest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$latest/Contents/Developer"
+          xcodebuild -version
+
+      # `swift build` only ever builds for macOS, so nothing else here checks
+      # the floors the package advertises, or the UIKit code (lifecycle and
+      # background time) that only compiles where UIKit exists. An API newer
+      # than the floor — URLSession.data(for:) being the obvious trap —
+      # compiles fine on macOS and fails only for the consumer.
+      - name: Build for ${{ matrix.destination }}
+        run: |
+          xcodebuild build -quiet \
             -scheme LogDuck \
-            -destination 'generic/platform=iOS' \
+            -destination '${{ matrix.destination }}' \
             CODE_SIGNING_ALLOWED=NO \
-            | xcpretty || exit ${PIPESTATUS[0]}
+            SWIFT_STRICT_CONCURRENCY=complete \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES

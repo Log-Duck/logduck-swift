@@ -94,14 +94,12 @@ final class LogDuckClientTests: XCTestCase {
         source: String = "test-suite"
     ) -> LogDuckClient {
         LogDuckClient(
-            options: LogDuckOptions(
-                apiKey: "ld_test_key",
-                source: source,
-                throwOnError: throwOnError,
-                retryEnabled: retryEnabled,
-                // Zero by default so a rate-limit retry does not actually sleep.
-                maxRetryDelay: maxRetryDelay
-            ),
+            apiKey: "ld_test_key",
+            source: source,
+            throwOnError: throwOnError,
+            retryEnabled: retryEnabled,
+            // Zero by default so a rate-limit retry does not actually sleep.
+            maxRetryDelay: maxRetryDelay,
             transport: transport,
             logger: SilentLogger()
         )
@@ -263,7 +261,7 @@ final class LogDuckClientTests: XCTestCase {
             LogDuckEvent(type: String(repeating: "a", count: 101)),
             LogDuckEvent(type: "ok", subject: String(repeating: "a", count: 501)),
             LogDuckEvent(type: "ok", sessionId: String(repeating: "a", count: 257)),
-            LogDuckEvent(type: "ok", emoji: String(repeating: "a", count: 11)),
+            LogDuckEvent(type: "ok", emoji: String(repeating: "a", count: 33)),
         ]
 
         for event in cases {
@@ -276,9 +274,92 @@ final class LogDuckClientTests: XCTestCase {
         }
     }
 
+    /// The server counts UTF-16 code units. A family emoji is one Character but
+    /// eleven code units, so counting Characters would let three through to a 400.
+    func testLengthLimitsCountUTF16CodeUnits() async throws {
+        let family = "👨‍👩‍👧‍👦"
+        XCTAssertEqual(family.count, 1)
+        XCTAssertEqual(family.utf16.count, 11)
+
+        let tooLong: [LogDuckEvent] = [
+            LogDuckEvent(type: "ok", emoji: family + family + family),
+            LogDuckEvent(type: "ok", message: String(repeating: "😀", count: 251)),
+            LogDuckEvent(type: "ok", subject: String(repeating: "é\u{301}", count: 251)),
+        ]
+        for event in tooLong {
+            let transport = FakeTransport([.ok()])
+            let response = try await makeClient(transport).send(event)
+            XCTAssertNil(response)
+            XCTAssertEqual(transport.callCount, 0)
+        }
+
+        let transport = FakeTransport([.ok()])
+        let response = try await makeClient(transport).send(
+            LogDuckEvent(type: "ok", message: String(repeating: "😀", count: 250), emoji: family)
+        )
+        XCTAssertNotNil(response)
+        XCTAssertEqual(transport.callCount, 1)
+    }
+
+    func testValidateConfigurationCountsSourceInUTF16CodeUnits() {
+        let client = LogDuckClient(
+            apiKey: "ld_x", source: String(repeating: "😀", count: 101),
+            transport: FakeTransport([.ok()]),
+            logger: SilentLogger()
+        )
+        XCTAssertFalse(client.validateConfiguration())
+    }
+
+    /// The server refuses `data` over 57,344 bytes of compact UTF-8 JSON.
+    func testRefusesDataOverTheServerByteLimitWithoutSending() async throws {
+        // {"k":"…"} is 8 bytes of structure around the value.
+        let fits: [String: JSONValue] = ["k": .string(String(repeating: "a", count: 57_344 - 8))]
+        let tooBig: [String: JSONValue] = ["k": .string(String(repeating: "a", count: 57_344 - 7))]
+        // Measured in UTF-8 bytes: 3 per character here, not 1.
+        let wide: [String: JSONValue] = ["k": .string(String(repeating: "€", count: 20_000))]
+        // A slash must count as one byte, as JSON.stringify writes it, not two.
+        let slashes: [String: JSONValue] = ["k": .string(String(repeating: "/", count: 57_344 - 8))]
+
+        for (data, sent) in [(fits, true), (tooBig, false), (wide, false), (slashes, true)] {
+            let transport = FakeTransport([.ok()])
+            let response = try await makeClient(transport).send(LogDuckEvent(type: "ok", data: data))
+            XCTAssertEqual(response != nil, sent)
+            XCTAssertEqual(transport.callCount, sent ? 1 : 0)
+        }
+    }
+
+    func testOversizedDataThrowsAValidationErrorWhenAskedTo() async {
+        let data: [String: JSONValue] = ["k": .string(String(repeating: "a", count: 60_000))]
+        do {
+            _ = try await makeClient(FakeTransport([.ok()]), throwOnError: true)
+                .send(LogDuckEvent(type: "ok", data: data))
+            XCTFail("expected a LogDuckError")
+        } catch let error as LogDuckError {
+            XCTAssertEqual(error.status, 400)
+        } catch {
+            XCTFail("expected a LogDuckError, got \(error)")
+        }
+    }
+
+    /// JSON has no NaN. With throwOnError off, that must not escape as an
+    /// exception.
+    func testANonFiniteNumberFailsQuietlyByDefault() async throws {
+        let transport = FakeTransport([.ok()])
+        let response = try await makeClient(transport).send(
+            LogDuckEvent(type: "ok", data: ["ratio": .double(.nan)])
+        )
+        XCTAssertNil(response)
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    func testADuplicateKeyInADictionaryLiteralKeepsTheLastValue() {
+        let value: JSONValue = ["a": 1, "a": 2]
+        XCTAssertEqual(value, .object(["a": 2]))
+    }
+
     func testFlagsAnAPIKeyWithoutTheLdPrefix() {
         let client = LogDuckClient(
-            options: LogDuckOptions(apiKey: "oops", source: "s"),
+            apiKey: "oops", source: "s",
             transport: FakeTransport([.ok()]),
             logger: SilentLogger()
         )
@@ -400,5 +481,179 @@ final class LogDuckClientTests: XCTestCase {
         } catch {
             XCTFail("expected a LogDuckError, got \(error)")
         }
+    }
+
+    func testTheMonthlyCapIsNeverRetriedOrWaitedFor() async {
+        let body = #"{"error":{"code":"EVENT_CAP_EXCEEDED","message":"cap","details":{"resetsAt":"2027-01-01T00:00:00.000Z"}}}"#
+        let transport = FakeTransport([
+            FakeTransport.Reply(status: 429, body: body, headers: ["Retry-After": "0"], error: nil), .ok(),
+        ])
+        let client = makeClient(transport, throwOnError: true, maxRetryDelay: 10)
+
+        do {
+            _ = try await client.send(LogDuckEvent(type: "user.signup"))
+            XCTFail("expected a LogDuckError")
+        } catch let error as LogDuckError {
+            XCTAssertEqual(error.code, "EVENT_CAP_EXCEEDED")
+            XCTAssertEqual(error.retryAfter, 0)
+            XCTAssertTrue(error.message.contains("resets at 2027-01-01T00:00:00.000Z"), error.message)
+            XCTAssertEqual(transport.callCount, 1)
+        } catch {
+            XCTFail("expected a LogDuckError, got \(error)")
+        }
+    }
+
+    /// timeoutIntervalForRequest alone is an idle timeout: a response that
+    /// keeps trickling in never trips it.
+    func testTheDefaultTransportTimeoutBoundsTheWholeRequest() {
+        let configuration = URLSessionTransport(timeout: 7).session.configuration
+        XCTAssertEqual(configuration.timeoutIntervalForRequest, 7)
+        XCTAssertEqual(configuration.timeoutIntervalForResource, 7)
+    }
+}
+
+// MARK: - Configuration, body size, redirects
+
+extension LogDuckClientTests {
+    private func client(
+        _ transport: FakeTransport,
+        apiKey: String = "ld_test_key",
+        baseURL: URL = URL(string: "https://api.logduck.com")!,
+        logger: LogDuckLogger = SilentLogger(),
+        throwOnError: Bool = true
+    ) -> LogDuckClient {
+        LogDuckClient(
+            apiKey: apiKey, source: "tests", throwOnError: throwOnError, maxRetryDelay: 0, baseURL: baseURL,
+            transport: transport,
+            logger: logger
+        )
+    }
+
+    private func sendError(_ client: LogDuckClient, _ event: LogDuckEvent = LogDuckEvent(type: "a.b")) async -> LogDuckError? {
+        do {
+            _ = try await client.send(event)
+            return nil
+        } catch {
+            return error as? LogDuckError
+        }
+    }
+
+    func testTrimsWhitespaceAroundTheAPIKey() async throws {
+        let transport = FakeTransport([.ok()])
+        _ = try await client(transport, apiKey: "  ld_test_key\n").send(LogDuckEvent(type: "a.b"))
+        XCTAssertEqual(transport.requests.first?.value(forHTTPHeaderField: "X-API-Key"), "ld_test_key")
+    }
+
+    func testAnAPIKeyWithAControlCharacterFailsLocallyWithoutNamingIt() async {
+        for key in ["ld_secret\r\nX-Evil: 1", "ld_sec\tret", "ld_sec\u{7F}ret", "ld_sec\u{1}ret"] {
+            let transport = FakeTransport([.ok()])
+            let logger = RecordingLogger()
+            let client = self.client(transport, apiKey: key, logger: logger)
+
+            let error = await sendError(client)
+            XCTAssertEqual(error?.message, "API key is invalid")
+            XCTAssertEqual(error?.status, 400)
+            XCTAssertFalse(client.validateConfiguration())
+            XCTAssertEqual(transport.callCount, 0, "a configuration error is never sent")
+            XCTAssertFalse(logger.messages.contains { $0.contains("sec") }, "the key must never be logged")
+        }
+    }
+
+    func testAnEmptyAPIKeyFailsLocally() async {
+        let transport = FakeTransport([.ok()])
+        let error = await sendError(client(transport, apiKey: "   "))
+        XCTAssertEqual(error?.message, "API key is not configured")
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    func testAConfigurationErrorIsQuietByDefault() async throws {
+        let transport = FakeTransport([.ok()])
+        let response = try await client(transport, apiKey: "", throwOnError: false).send(LogDuckEvent(type: "a.b"))
+        XCTAssertNil(response)
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    func testBaseURLMustBeHTTPSExceptOnThisMachine() async {
+        let refused = ["http://api.example.com", "ftp://api.example.com", "/v1", "mailto:a@b.c"]
+        for url in refused {
+            let transport = FakeTransport([.ok()])
+            let client = self.client(transport, baseURL: URL(string: url)!)
+            let error = await sendError(client)
+            XCTAssertEqual(error?.status, 400, url)
+            XCTAssertTrue(error?.message.contains("baseURL") == true, url)
+            XCTAssertFalse(client.validateConfiguration(), url)
+            XCTAssertEqual(transport.callCount, 0, url)
+        }
+
+        let accepted = ["https://api.example.com", "http://localhost:5001", "http://127.0.0.1", "http://[::1]:8080"]
+        for url in accepted {
+            let transport = FakeTransport([.ok()])
+            let error = await sendError(client(transport, baseURL: URL(string: url)!))
+            XCTAssertNil(error, url)
+            XCTAssertEqual(transport.callCount, 1, url)
+        }
+    }
+
+    /// Each field's own limit is in code units; an escaped control character
+    /// is six bytes, so the fields together can pass the server's 64 KiB.
+    func testRefusesABodyOverTheServerCapWithoutSending() async {
+        let transport = FakeTransport([.ok()])
+        func controls(_ count: Int) -> String { String(repeating: "\u{1}", count: count) }
+        let client = LogDuckClient(
+            apiKey: "ld_test_key", source: controls(200), throwOnError: true,
+            transport: transport,
+            logger: SilentLogger()
+        )
+        // Every field at its limit; data at 57,338 of its 57,344 bytes.
+        let event = LogDuckEvent(
+            type: String(repeating: "a", count: 100),
+            subject: controls(500),
+            sessionId: controls(256),
+            message: controls(500),
+            data: ["x": .string(String(repeating: "a", count: 57_330))],
+            emoji: controls(32)
+        )
+
+        let error = await sendError(client, event)
+        XCTAssertEqual(error?.code, "PAYLOAD_TOO_LARGE")
+        XCTAssertEqual(error?.status, 413)
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    func testDoesNotRetryARedirect() async {
+        for status in [301, 302, 304, 307] {
+            let transport = FakeTransport([.status(status), .ok()])
+            let error = await sendError(client(transport))
+            XCTAssertEqual(error?.status, status)
+            XCTAssertEqual(transport.callCount, 1, "\(status) must not be retried")
+        }
+    }
+
+    func testReportsDataItCannotEncodeAsA400() async throws {
+        let client = LogDuckClient(
+            apiKey: "ld_test_key", source: "tests", throwOnError: true,
+            transport: FakeTransport([]), logger: SilentLogger())
+        do {
+            _ = try await client.send(LogDuckEvent(type: "a.b", data: ["n": .double(.nan)]))
+            XCTFail("expected an error")
+        } catch let error as LogDuckError {
+            XCTAssertEqual(error.status, 400)
+        }
+    }
+
+    func testRefusesAKeyThatIsNotPrintableASCII() async throws {
+        let transport = FakeTransport([])
+        let client = LogDuckClient(
+            apiKey: "ld_\u{E6}", source: "tests", transport: transport, logger: SilentLogger())
+        XCTAssertFalse(client.validateConfiguration())
+        let sent = try await client.send(LogDuckEvent(type: "a.b"))
+        XCTAssertNil(sent)
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    func testGivesURLSessionALimitItCanCount() {
+        let day: TimeInterval = 24 * 60 * 60
+        XCTAssertEqual([0.25, 1, 30, 30.5].map(URLSessionTransport.accepted), [1, 1, 30, 31])
+        XCTAssertEqual([0, -1, .infinity, .nan, 1e300].map(URLSessionTransport.accepted), [day, day, day, day, day])
     }
 }

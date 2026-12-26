@@ -19,7 +19,7 @@ enum RetryDecision: Equatable {
         case let (.retry(l, _), .retry(r, _)):
             return l == r
         case let (.fail(l, _), .fail(r, _)):
-            return l.status == r.status && l.retryAfter == r.retryAfter
+            return l.status == r.status && l.retryAfter == r.retryAfter && l.code == r.code
         default:
             return false
         }
@@ -36,16 +36,43 @@ enum RetryPolicy {
     /// that just asked us to back off.
     static let retryAfterFallback: TimeInterval = 60
 
+    /// The longest `Retry-After` taken at its word: a year. An absurd value
+    /// would trap when converted to `Int` for a message.
+    static let retryAfterMax: TimeInterval = 365 * 24 * 60 * 60
+
     static func decide(
         status: Int,
         retryAfterHeader: String?,
         body: String,
         attempt: Int,
         maxAttempts: Int,
-        maxRetryDelay: TimeInterval
+        maxRetryDelay: TimeInterval,
+        fits: (TimeInterval) -> Bool = { _ in true }
     ) -> RetryDecision {
         if (200..<300).contains(status) {
             return .succeed
+        }
+
+        let server = ServerErrorBody(body)
+
+        // The monthly cap clears only when the billing cycle does, so neither
+        // retrying nor waiting can help. Retry-After, when sent, is the time to
+        // the reset: surfaced as-is, never replaced by the rate-limit fallback,
+        // because a guessed minute would have the caller retry into the same
+        // refusal.
+        if status == 429, server.code == eventCapCode {
+            var message = "Monthly event cap reached for this project"
+            if let resetsAt = server.resetsAt { message += "; resets at \(resetsAt)" }
+            return .fail(
+                error: LogDuckError(
+                    message,
+                    status: status,
+                    body: body,
+                    retryAfter: retryAfterIfPresent(retryAfterHeader),
+                    code: server.code
+                ),
+                warning: "event dropped: \(message.prefix(1).lowercased())\(message.dropFirst())"
+            )
         }
 
         // 429 is the one 4xx worth retrying: the server tells us when its
@@ -53,7 +80,7 @@ enum RetryPolicy {
         if status == 429 {
             let retryAfter = parseRetryAfter(retryAfterHeader)
 
-            if attempt < maxAttempts, retryAfter <= maxRetryDelay {
+            if attempt < maxAttempts, retryAfter <= maxRetryDelay, fits(retryAfter) {
                 return .retry(
                     delay: retryAfter,
                     reason: "rate limited, retrying in \(Int(retryAfter))s"
@@ -67,35 +94,36 @@ enum RetryPolicy {
                     "Rate limit exceeded. Retry after \(Int(retryAfter))s.",
                     status: status,
                     body: body,
-                    retryAfter: retryAfter
+                    retryAfter: retryAfter,
+                    code: server.code
                 ),
                 warning: "event dropped: rate limit exceeded, retry after \(Int(retryAfter))s"
             )
         }
 
-        // Any other 4xx is our fault and will fail identically next time.
-        if (400..<500).contains(status) {
-            let message = clientErrorMessage(status)
+        // Any other 4xx is our fault and will fail identically next time. A
+        // 3xx or 1xx is no better: the API never redirects, so one means a
+        // wrong baseURL or a proxy, and repeating the request changes nothing.
+        if !(500..<600).contains(status) {
+            let message = server.message ?? clientErrorMessage(status)
             return .fail(
-                error: LogDuckError(message, status: status, body: body),
+                error: LogDuckError(message, status: status, body: body, code: server.code),
                 warning: "event failed: \(message)"
             )
         }
 
-        if attempt < maxAttempts {
+        if attempt < maxAttempts, fits(transientRetryDelay) {
             return .retry(
                 delay: transientRetryDelay,
                 reason: "request failed with status \(status), retrying"
             )
         }
 
+        var message = "Request failed with status \(status) after \(attempts(attempt))"
+        if let detail = server.message { message += ": \(detail)" }
         return .fail(
-            error: LogDuckError(
-                "Request failed with status \(status) after \(maxAttempts) attempts",
-                status: status,
-                body: body
-            ),
-            warning: "event failed after \(maxAttempts) attempts"
+            error: LogDuckError(message, status: status, body: body, code: server.code),
+            warning: "event failed: \(message)"
         )
     }
 
@@ -103,21 +131,22 @@ enum RetryPolicy {
     static func decideTransportFailure(
         error: Error,
         attempt: Int,
-        maxAttempts: Int
+        maxAttempts: Int,
+        fits: (TimeInterval) -> Bool = { _ in true }
     ) -> RetryDecision {
-        if attempt < maxAttempts {
+        if attempt < maxAttempts, fits(transientRetryDelay) {
             return .retry(
                 delay: transientRetryDelay,
                 reason: "request failed (\(error.localizedDescription)), retrying"
             )
         }
 
-        return .fail(
-            error: LogDuckError(
-                "\(error.localizedDescription) (after \(maxAttempts) attempts)"
-            ),
-            warning: "event failed after \(maxAttempts) attempts"
-        )
+        let message = "\(error.localizedDescription) (after \(attempts(attempt)))"
+        return .fail(error: LogDuckError(message), warning: "event failed: \(message)")
+    }
+
+    private static func attempts(_ count: Int) -> String {
+        count == 1 ? "1 attempt" : "\(count) attempts"
     }
 
     /// Seconds to wait, from either form the spec allows.
@@ -126,28 +155,61 @@ enum RetryPolicy {
     /// form as unparseable would fall back to a full minute and delay events
     /// that were only seconds from being sendable.
     static func parseRetryAfter(_ header: String?, now: Date = Date()) -> TimeInterval {
+        retryAfterIfPresent(header, now: now) ?? retryAfterFallback
+    }
+
+    /// Seconds to wait, or `nil` when the header is absent or unreadable.
+    static func retryAfterIfPresent(_ header: String?, now: Date = Date()) -> TimeInterval? {
         guard let header = header?.trimmingCharacters(in: .whitespaces), !header.isEmpty else {
-            return retryAfterFallback
+            return nil
         }
 
-        if let seconds = TimeInterval(header) {
-            return max(0, seconds)
+        if let seconds = TimeInterval(header), seconds.isFinite {
+            return min(max(0, seconds), retryAfterMax)
         }
 
         if let date = httpDate(from: header) {
-            return max(0, date.timeIntervalSince(now))
+            return min(max(0, date.timeIntervalSince(now)), retryAfterMax)
         }
 
-        return retryAfterFallback
+        return nil
     }
 
+    /// `error.code` the server sends when the project's monthly cap is spent.
+    static let eventCapCode = "EVENT_CAP_EXCEEDED"
+
+    /// Used only when the response carries no `error.message` of its own.
     private static func clientErrorMessage(_ status: Int) -> String {
         switch status {
         case 400: return "Validation error"
-        case 401: return "Invalid API key"
-        case 403: return "API key expired or unauthorized"
+        case 401: return "API key missing, invalid, expired or revoked"
+        case 403: return "Refused: the project or environment is archived, or this key does not allow this origin"
+        case 413: return "Payload too large"
         default: return "Request failed with status \(status)"
         }
+    }
+}
+
+/// The server's error body, `{"error": {"code", "message", "details"}}`.
+///
+/// Every field is optional: a proxy or load balancer in front of the API can
+/// answer with HTML or nothing at all, and that must read as "no detail", not
+/// as a failure of its own.
+struct ServerErrorBody {
+    var code: String?
+    var message: String?
+    var resetsAt: String?
+
+    init(_ body: String) {
+        guard
+            let data = body.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let error = root["error"] as? [String: Any]
+        else { return }
+
+        code = (error["code"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        message = (error["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        resetsAt = (error["details"] as? [String: Any])?["resetsAt"] as? String
     }
 }
 

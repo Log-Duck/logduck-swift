@@ -4,15 +4,18 @@ import Foundation
 public struct LogDuckEvent: Sendable {
     /// What happened, e.g. `user.signup` (required, max 100 characters).
     ///
-    /// The server lowercases this and requires it to match
-    /// `^[a-z][a-z0-9_.]*$` — letters, digits, underscores and dots, starting
-    /// with a letter. A hyphen is rejected with a 400.
+    /// Every length limit on an event counts UTF-16 code units, as the server
+    /// does: most emoji count as two, and some as more.
+    ///
+    /// Letters, digits, underscores and dots, starting with a letter. Anything
+    /// else, such as a hyphen, is refused before it is sent. The server
+    /// lowercases it.
     public var type: String
 
-    /// The resource the event is about, e.g. a user or order id (max 500).
+    /// What the event happened to, e.g. an order id (max 500). The person who
+    /// acted goes in ``userId``.
     public var subject: String?
 
-    /// Groups related events within a session (max 256).
     /// Groups related events within a session (max 256).
     ///
     /// Sent as `sessionid`: a CloudEvents extension attribute name must be
@@ -28,11 +31,42 @@ public struct LogDuckEvent: Sendable {
     /// When it happened. Defaults to server time if unset.
     public var time: Date?
 
-    /// Arbitrary JSON payload.
+    /// Arbitrary JSON payload, at most 56 KiB (57,344 bytes) as compact UTF-8
+    /// JSON. A larger one is refused before it is sent.
     public var data: [String: JSONValue]?
 
     /// Shown alongside the event in the dashboard (max 10 characters).
     public var emoji: String?
+
+    /// The end user who acted, as your own id for them (max 128). Use an
+    /// opaque id rather than an email address. Overrides
+    /// ``LogDuckClient/userId``; an empty string sends no user id at all.
+    public var userId: String?
+
+    /// The end user's IPv4 or IPv6 address, for a server that sends events on
+    /// their behalf: without it, or one of the fields below, the event is
+    /// placed where the server is. LogDuck looks the location up and does not
+    /// store the address. Leave it out in an app on the user's own device,
+    /// where LogDuck already sees it. Ignored when a field below is set.
+    public var userIp: String?
+
+    /// ISO 3166-1 alpha-2 code, e.g. `NO`. Required with ``userRegion`` or
+    /// ``userCity``.
+    public var userCountry: String?
+
+    /// State, province or region, by name (max 100).
+    public var userRegion: String?
+
+    /// City, by name (max 100).
+    public var userCity: String?
+
+    /// Decimal degrees, -90 to 90, together with ``userLongitude``. Sent
+    /// rounded to 2 decimals, about 1 km.
+    public var userLatitude: Double?
+
+    /// Decimal degrees, -180 to 180, together with ``userLatitude``. Sent
+    /// rounded to 2 decimals.
+    public var userLongitude: Double?
 
     public init(
         type: String,
@@ -41,7 +75,14 @@ public struct LogDuckEvent: Sendable {
         message: String? = nil,
         time: Date? = nil,
         data: [String: JSONValue]? = nil,
-        emoji: String? = nil
+        emoji: String? = nil,
+        userId: String? = nil,
+        userIp: String? = nil,
+        userCountry: String? = nil,
+        userRegion: String? = nil,
+        userCity: String? = nil,
+        userLatitude: Double? = nil,
+        userLongitude: Double? = nil
     ) {
         self.type = type
         self.subject = subject
@@ -50,6 +91,13 @@ public struct LogDuckEvent: Sendable {
         self.time = time
         self.data = data
         self.emoji = emoji
+        self.userId = userId
+        self.userIp = userIp
+        self.userCountry = userCountry
+        self.userRegion = userRegion
+        self.userCity = userCity
+        self.userLatitude = userLatitude
+        self.userLongitude = userLongitude
     }
 }
 
@@ -105,8 +153,10 @@ extension JSONValue: ExpressibleByArrayLiteral {
 }
 
 extension JSONValue: ExpressibleByDictionaryLiteral {
+    /// A key written twice keeps its last value, as in a JSON object, rather
+    /// than trapping: a logging SDK must not crash the app over a typo.
     public init(dictionaryLiteral elements: (String, JSONValue)...) {
-        self = .object(Dictionary(uniqueKeysWithValues: elements))
+        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
     }
 }
 
