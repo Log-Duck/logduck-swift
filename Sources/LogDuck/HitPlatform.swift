@@ -1,7 +1,7 @@
 import Foundation
 
 /// The platform a hit is reported from, as the server names them (`HIT_PLATFORMS`
-/// in its `hit.ts`). It drops a hit whose platform it does not know.
+/// in its `hit.ts`). It stores a name it does not know as `other`.
 enum HitPlatform {
     static let current: String = {
         #if targetEnvironment(macCatalyst) || os(macOS)
