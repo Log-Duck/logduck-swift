@@ -18,6 +18,14 @@ final class PrivacyManifestTests: XCTestCase {
         XCTAssertEqual(defaults["NSPrivacyAccessedAPITypeReasons"] as? [String], ["CA92.1"])
     }
 
+    /// `ProcessInfo.systemUptime`, which times a send.
+    func testDeclaresTheSystemBootTimeReason() throws {
+        let apis = try XCTUnwrap(manifest()["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let bootTime = try XCTUnwrap(
+            apis.first { $0["NSPrivacyAccessedAPIType"] as? String == "NSPrivacyAccessedAPICategorySystemBootTime" })
+        XCTAssertEqual(bootTime["NSPrivacyAccessedAPITypeReasons"] as? [String], ["35F9.1"])
+    }
+
     func testDeclaresWhatLogDuckUsageCollectsAndNoTracking() throws {
         let manifest = try manifest()
         XCTAssertEqual(manifest["NSPrivacyTracking"] as? Bool, false)

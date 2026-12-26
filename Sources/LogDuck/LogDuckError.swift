@@ -2,8 +2,8 @@ import Foundation
 
 /// Thrown when a request fails and the client's `throwOnError` is on.
 ///
-/// When it is not (the default), the same value is passed to the configured
-/// logger so the detail is still available.
+/// When it is not (the default), the client logs a warning that names the
+/// problem instead.
 public struct LogDuckError: Error, Sendable {
     public let message: String
 

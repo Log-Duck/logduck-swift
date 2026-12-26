@@ -19,8 +19,8 @@ let package = Package(
         .target(
             name: "LogDuck",
             // The privacy manifest Apple requires of an SDK that touches a
-            // "required reason" API (UserDefaults, in LogDuckUsage) and that
-            // collects data an app must declare. Xcode merges it into the
+            // "required reason" API (UserDefaults, and the system uptime that
+            // times a send) and that collects data an app must declare. Xcode merges it into the
             // app's privacy report.
             resources: [.process("PrivacyInfo.xcprivacy")]
         ),

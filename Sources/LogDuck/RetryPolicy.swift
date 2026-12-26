@@ -123,7 +123,7 @@ enum RetryPolicy {
         if let detail = server.message { message += ": \(detail)" }
         return .fail(
             error: LogDuckError(message, status: status, body: body, code: server.code),
-            warning: "event failed after \(attempts(attempt))"
+            warning: "event failed: \(message)"
         )
     }
 
@@ -141,12 +141,8 @@ enum RetryPolicy {
             )
         }
 
-        return .fail(
-            error: LogDuckError(
-                "\(error.localizedDescription) (after \(attempts(attempt)))"
-            ),
-            warning: "event failed after \(attempts(attempt))"
-        )
+        let message = "\(error.localizedDescription) (after \(attempts(attempt)))"
+        return .fail(error: LogDuckError(message), warning: "event failed: \(message)")
     }
 
     private static func attempts(_ count: Int) -> String {

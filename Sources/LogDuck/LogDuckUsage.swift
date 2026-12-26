@@ -23,7 +23,8 @@ import Foundation
 /// Where UIKit is available — iOS, iPadOS, Mac Catalyst, tvOS and visionOS —
 /// `app.install` (once ever), `app.open` (once per process), `app.foreground`
 /// and `app.background` are recorded for you. On macOS, watchOS and Linux,
-/// call ``open()``, ``foreground()`` and ``background()`` yourself.
+/// call ``open()``, ``foreground()`` and ``background()`` yourself, and before
+/// a short program exits, ``flushAndWait()``.
 ///
 /// Each hit names the platform it came from: `ios`, `ipados`, `macos` (Mac
 /// Catalyst and iOS apps on a Mac included), `tvos`, `watchos`, `visionos` or
@@ -101,6 +102,7 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// Launched into the background: `app.open` waits until the app first
     /// becomes active, since nobody is using it until then.
     private var openDeferred = false
+    private var deferredAt: Date?
     private var inBackground = false
     private var backgroundedAt: Date?
     private var timer: Task<Void, Never>?
@@ -111,6 +113,8 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// Set from a 429's Retry-After: no flush sends before then.
     private var retryNotBefore: Date?
     private var warnedRejected = false
+    /// Flushes that failed since the last request that got through.
+    private var failures = 0
     private var stopped = false
     private var observers: [NSObjectProtocol] = []
 
@@ -125,6 +129,8 @@ public final class LogDuckUsage: @unchecked Sendable {
     ///   - dimensions: Attached to every hit: at most ten lowercase keys with
     ///     string values of at most 256 characters. Never an identifier.
     ///   - baseURL: Override only for a self-hosted deployment or in tests.
+    ///     An absolute `https` URL; plain `http` only for `localhost`,
+    ///     `127.0.0.1` and `::1`. With anything else nothing is recorded.
     ///   - transport: Swap the HTTP layer, mainly for tests.
     ///   - logger: Where warnings go.
     public convenience init(
@@ -143,7 +149,7 @@ public final class LogDuckUsage: @unchecked Sendable {
             transport: transport,
             logger: logger,
             defaults: .standard,
-            queueFile: Self.defaultQueueFile(),
+            queueFile: Self.defaultQueueFile(key: key),
             flushInterval: 1,
             automaticLifecycle: true,
             now: { Date() },
@@ -170,7 +176,9 @@ public final class LogDuckUsage: @unchecked Sendable {
         self.transport = transport ?? URLSessionTransport()
         self.logger = logger
         self.defaults = defaults
-        self.queueFile = queueFile
+        let problem = LogDuckClient.baseURLProblem(baseURL)
+        self.queueFile = problem == nil ? queueFile : nil
+        self.stopped = problem != nil
         self.flushInterval = flushInterval
         self.now = now
         self.backgroundTime = backgroundTime
@@ -180,6 +188,7 @@ public final class LogDuckUsage: @unchecked Sendable {
             .map { Self.clipped($0, to: Self.versionMax) }
         self.osVersion = Self.clipped(Self.currentOSVersion(), to: Self.versionMax)
 
+        if let problem { warn("\(problem) - nothing is recorded") }
         if self.key.isEmpty { warn("no key configured - every request will be refused") }
         self.dimensions = cleanDimensions(dimensions)
         self.userId = Self.cleanUserId(userId)
@@ -189,7 +198,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         self.queueOnDisk = !queue.isEmpty
 
         #if canImport(UIKit) && !os(watchOS)
-            if automaticLifecycle {
+            if automaticLifecycle, problem == nil {
                 observeLifecycle()
                 openUnlessLaunchedInBackground()
             }
@@ -223,7 +232,7 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// ignored.
     public func open() {
         let firstOpen: Bool = locked {
-            if opened { return false }
+            if opened || stopped { return false }
             opened = true
             return true
         }
@@ -235,18 +244,26 @@ public final class LogDuckUsage: @unchecked Sendable {
         record("app.open")
     }
 
-    /// Records `app.foreground`. After 30 minutes in the background a new
-    /// session begins. Recorded for you where UIKit is available.
+    /// Records `app.foreground` when the app returns from the background; does
+    /// nothing otherwise, so a launch records `app.open` only. After 30 minutes
+    /// in the background a new session begins. Recorded for you where UIKit is
+    /// available.
     public func foreground() {
-        locked {
-            if let since = backgroundedAt, now().timeIntervalSince(since) >= Self.sessionTimeout {
-                sessionId = Self.newId()
-                lastScreen = nil
-            }
+        let returned: Bool = locked {
+            guard let since = backgroundedAt else { return false }
+            renewSession(ifIdleSince: since)
             inBackground = false
             backgroundedAt = nil
+            return true
         }
-        record("app.foreground")
+        if returned { record("app.foreground") }
+    }
+
+    /// Call with the lock held.
+    private func renewSession(ifIdleSince since: Date) {
+        guard now().timeIntervalSince(since) >= Self.sessionTimeout else { return }
+        sessionId = Self.newId()
+        lastScreen = nil
     }
 
     /// Records `app.background` and sends what is queued at once, in a single
@@ -294,29 +311,41 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// `true` mints a random install ID, keeps it in `UserDefaults` and
     /// attaches it to every later hit; `false` deletes it and strips it from
     /// hits still queued, in memory and on disk. Nothing identifying is stored
-    /// before `consent(true)`. A request already in flight cannot be recalled,
-    /// so the hits it carries keep the ID they were sent with.
+    /// before `consent(true)`. A request already in flight cannot be recalled;
+    /// its retry goes without the ID.
     public func consent(_ granted: Bool) {
         let rewrite: Bool = locked {
             if granted {
-                if installId == nil {
-                    let id = Self.newId()
-                    defaults.set(id, forKey: Self.installIdKey)
-                    installId = id
-                }
+                if installId == nil { installId = Self.newId() }
                 return false
             } else {
                 installId = nil
-                defaults.removeObject(forKey: Self.installIdKey)
                 for index in queue.indices { queue[index].installid = nil }
                 return queueOnDisk
             }
         }
+        storeInstallId()
         if rewrite { persist() }
     }
 
-    /// Links later hits to your own user ID and marks them logged in. Stores
-    /// nothing on the device. When the user is known at launch, pass `userId`
+    /// Without the lock: `UserDefaults` tells its observers on this thread
+    /// before it returns, and one of them may call the tracker. Written again
+    /// when another call to ``consent(_:)`` changed the ID meanwhile.
+    private func storeInstallId() {
+        while true {
+            let id = locked { installId }
+            if let id {
+                defaults.set(id, forKey: Self.installIdKey)
+            } else {
+                defaults.removeObject(forKey: Self.installIdKey)
+            }
+            if locked({ installId == id }) { return }
+        }
+    }
+
+    /// Links later hits to your own user ID and marks them logged in. The ID is
+    /// never written to the device: a hit that waits on disk for the next
+    /// launch is sent without it. When the user is known at launch, pass `userId`
     /// to the initializer instead.
     public func identify(_ userId: String) {
         let cleaned = Self.cleanUserId(userId)
@@ -348,8 +377,15 @@ public final class LogDuckUsage: @unchecked Sendable {
         Task { await self.flushAndWait() }
     }
 
+    /// Sends whatever is queued and returns when that is done, or has failed.
+    /// Call it before a command-line program exits.
+    public func flushAndWait() async {
+        await flushAndWait(maxBatches: .max, attempts: 2)
+    }
+
     /// Stops recording, detaches the lifecycle observers and sends what is
-    /// queued.
+    /// queued. The queue is on disk before this returns, so a process that
+    /// exits at once sends it on its next launch.
     public func stop() {
         let detached: [NSObjectProtocol] = locked {
             stopped = true
@@ -359,6 +395,7 @@ public final class LogDuckUsage: @unchecked Sendable {
             return observers
         }
         for observer in detached { NotificationCenter.default.removeObserver(observer) }
+        persist()
         flush()
     }
 
@@ -421,7 +458,7 @@ public final class LogDuckUsage: @unchecked Sendable {
     /// - Parameters:
     ///   - maxBatches: Requests to make at most. `background()` makes one.
     ///   - attempts: 2 retries once on a 5xx or network failure, like events.
-    func flushAndWait(maxBatches: Int = .max, attempts: Int = 2) async {
+    func flushAndWait(maxBatches: Int, attempts: Int) async {
         let task: Task<Void, Never> = locked {
             let previous = flushChain
             let task = Task {
@@ -448,6 +485,7 @@ public final class LogDuckUsage: @unchecked Sendable {
         // Halved on each 413 and kept small for the rest of this drain.
         var countLimit = Self.batchSize
         var requests = 0
+        var attempt = 1
         while requests < maxBatches {
             let queued: [Hit] = locked {
                 timer?.cancel()
@@ -465,10 +503,21 @@ public final class LogDuckUsage: @unchecked Sendable {
                 continue
             }
             let batch = encoded.hits
+            let result = await post(encoded.body)
+            if case .failed(nil) = result, attempt < attempts,
+                (try? await sleep(seconds: RetryPolicy.transientRetryDelay)) != nil
+            {
+                // Round again rather than the same body: consent may have been
+                // withdrawn since.
+                attempt += 1
+                continue
+            }
+            attempt = 1
             requests += 1
 
-            switch await post(encoded.body, attempts: attempts) {
+            switch result {
             case .delivered:
+                locked { failures = 0 }
                 remove(batch)
             case .tooLarge where batch.count > 1:
                 // The byte cap should prevent this; if the server's limit is
@@ -491,6 +540,11 @@ public final class LogDuckUsage: @unchecked Sendable {
                     let until = now().addingTimeInterval(retryAfter)
                     locked { retryNotBefore = until }
                 }
+                let failedInARow: Int = locked {
+                    failures += 1
+                    return failures
+                }
+                if failedInARow == 3 { warn("sending failed three times in a row; hits are kept and sent later") }
                 // Kept for the next flush, and on disk in case there is none.
                 persist()
                 return
@@ -530,12 +584,12 @@ public final class LogDuckUsage: @unchecked Sendable {
         case tooLarge
         /// Any other non-2xx: it will fail identically next time.
         case rejected(status: Int)
-        /// 5xx, 429 or no response: worth sending again. Any other status,
-        /// a 3xx included, is `rejected`.
+        /// 5xx, 429 or no response: worth sending again, though not before
+        /// `retryAfter`. Any other status, a 3xx included, is `rejected`.
         case failed(retryAfter: TimeInterval?)
     }
 
-    private func post(_ body: Data, attempts: Int) async -> PostResult {
+    private func post(_ body: Data) async -> PostResult {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         // text/plain keeps the request "simple" for browsers; the server reads
@@ -544,32 +598,29 @@ public final class LogDuckUsage: @unchecked Sendable {
         request.setValue("LogDuck-Swift/\(logDuckSDKVersion)", forHTTPHeaderField: "User-Agent")
         request.httpBody = body
 
-        let outcome: RequestOutcome
-        do {
-            outcome = try await performWithRetry(
-                request,
-                transport: transport,
-                maxAttempts: max(1, attempts),
-                timeout: Self.requestTimeout,
-                // A usage flush never waits out a rate-limit window; the hits
-                // stay queued for the next one instead.
-                maxRetryDelay: 0,
-                logger: logger
-            )
-        } catch {
-            // Cancelled: nothing was confirmed, so the hits stay queued.
-            return .failed(retryAfter: nil)
-        }
+        guard
+            let (data, response) = try? await performAttempt(
+                request, transport: transport, timeout: Self.requestTimeout)
+        else { return .failed(retryAfter: nil) }
 
-        switch outcome {
-        case .succeeded:
+        let status = response.statusCode
+        let header = retryAfterHeader(from: response)
+        switch status {
+        case 200..<300:
             locked { retryNotBefore = nil }
             return .delivered
-        case let .failed(error, _):
-            guard let status = error.status else { return .failed(retryAfter: nil) }
-            if status == 413 { return .tooLarge }
-            if status == 429 { return .failed(retryAfter: error.retryAfter) }
-            if (500..<600).contains(status) { return .failed(retryAfter: nil) }
+        case 413:
+            return .tooLarge
+        case 429:
+            // A spent quota may come without a Retry-After; a rate limit is
+            // never shorter than its window.
+            let capped = ServerErrorBody(String(decoding: data, as: UTF8.self)).code == RetryPolicy.eventCapCode
+            return .failed(
+                retryAfter: capped
+                    ? RetryPolicy.retryAfterIfPresent(header) : RetryPolicy.parseRetryAfter(header))
+        case 500..<600:
+            return .failed(retryAfter: RetryPolicy.retryAfterIfPresent(header))
+        default:
             return .rejected(status: status)
         }
     }
@@ -583,17 +634,24 @@ public final class LogDuckUsage: @unchecked Sendable {
 
     // MARK: - The queue on disk
 
-    /// `Library/Caches/logduck/usage.json`. An unsandboxed Mac app shares its
-    /// caches directory with every other app, so there it sits one level down,
-    /// under the bundle identifier.
-    static func defaultQueueFile() -> URL? {
+    /// `Library/Caches/logduck/usage-<hash of the key>.json`: after a change of
+    /// key, the old key's hits must not reach the new key's project. An
+    /// unsandboxed Mac app and a Linux program share the caches directory with
+    /// every other, so there the file sits one level down, under the bundle
+    /// identifier or the program's name.
+    static func defaultQueueFile(key: String) -> URL? {
         guard var caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        #if os(macOS)
-            caches.appendPathComponent(Bundle.main.bundleIdentifier ?? "app")
+        #if os(macOS) || os(Linux)
+            caches.appendPathComponent(Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName)
         #endif
-        return caches.appendingPathComponent("logduck").appendingPathComponent("usage.json")
+        // FNV-1a. `Hasher` is seeded anew in every process.
+        let hash = key.trimmingCharacters(in: .whitespacesAndNewlines).utf8.reduce(0xcbf2_9ce4_8422_2325 as UInt64) {
+            ($0 ^ UInt64($1)) &* 0x100_0000_01b3
+        }
+        return caches.appendingPathComponent("logduck")
+            .appendingPathComponent("usage-\(String(hash, radix: 16)).json")
     }
 
     /// Callable from any thread. The snapshot is taken inside `fileLock`, so
@@ -602,7 +660,9 @@ public final class LogDuckUsage: @unchecked Sendable {
         guard let queueFile else { return }
         fileLock.lock()
         defer { fileLock.unlock() }
-        let snapshot: [Hit] = locked { queue }
+        var snapshot: [Hit] = locked { queue }
+        // It is personal data, and the app may keep it off the device on purpose.
+        for index in snapshot.indices { snapshot[index].userid = nil }
         do {
             if snapshot.isEmpty {
                 try? FileManager.default.removeItem(at: queueFile)
@@ -651,17 +711,23 @@ public final class LogDuckUsage: @unchecked Sendable {
         /// visit that never happened, and fold the background launch and the
         /// real use hours later into one session.
         ///
-        /// `applicationState` is main-thread only. Created on the main thread,
-        /// as in `didFinishLaunching`, it is read at once; elsewhere the check
-        /// hops to the main thread. An app extension has no `UIApplication`,
-        /// and records `app.open`.
+        /// Nor is `.background` proof of one: an app with scenes is in that
+        /// state in `didFinishLaunching` on every launch, and in a SwiftUI
+        /// `App.init` there is no `UIApplication` to ask yet. So in all of these
+        /// `app.open` waits for the app to become active, which on an ordinary
+        /// launch is a moment later.
+        ///
+        /// `applicationState` is main-thread only: created elsewhere, the
+        /// tracker hops there. An app extension never becomes active, and
+        /// records `app.open` at once.
         private func openUnlessLaunchedInBackground() {
             let decide: @MainActor @Sendable () -> Void = { [weak self] in
                 guard let self else { return }
-                if extensionSafeApplication()?.applicationState == .background {
-                    self.launchedInBackground()
-                } else {
+                let state = extensionSafeApplication()?.applicationState
+                if isAppExtension || (state != nil && state != .background) {
                     self.open()
+                } else {
+                    self.launchedInBackground()
                 }
             }
             if Thread.isMainThread {
@@ -672,12 +738,13 @@ public final class LogDuckUsage: @unchecked Sendable {
         }
     #endif
 
-    /// The app was launched into the background: nothing is sent, and
-    /// `app.open` waits for ``becameActive()``.
+    /// The app is not in use, or not yet: nothing is sent, and `app.open` waits
+    /// for ``becameActive()``.
     func launchedInBackground() {
         locked {
             guard !opened else { return }
             openDeferred = true
+            deferredAt = now()
             inBackground = true
             timer?.cancel()
             timer = nil
@@ -690,10 +757,9 @@ public final class LogDuckUsage: @unchecked Sendable {
         let action: (open: Bool, foreground: Bool) = locked {
             if openDeferred {
                 openDeferred = false
-                // Anything recorded during the background launch belongs to
-                // no visit; this one starts fresh.
-                sessionId = Self.newId()
-                lastScreen = nil
+                // On an ordinary launch the wait was a moment, and what was
+                // recorded in it belongs to this visit.
+                if let deferredAt { renewSession(ifIdleSince: deferredAt) }
                 inBackground = false
                 backgroundedAt = nil
                 return (true, false)
@@ -825,12 +891,14 @@ protocol BackgroundTime: Sendable {
         }
     }
 
+    let isAppExtension = Bundle.main.bundlePath.hasSuffix(".appex")
+
     /// Not `UIApplication.shared`, which is unavailable in an app extension —
     /// and an extension may link this package. An extension has no
     /// application of its own, so there it answers nil.
     @MainActor
     func extensionSafeApplication() -> UIApplication? {
-        guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
+        guard !isAppExtension else { return nil }
         return UIApplication.value(forKey: "sharedApplication") as? UIApplication
     }
 

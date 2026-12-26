@@ -58,6 +58,7 @@ Only `apiKey` and `source` are required. The values below are the defaults you
 get by omitting each one.
 
 ```swift
+import Foundation
 import LogDuck
 
 let logduck = LogDuckClient(
@@ -81,7 +82,7 @@ try await logduck.send(
         message: "Order placed on the Pro plan", // optional — the push notification body, max 500 chars
         time: Date(),                           // optional — defaults to when the server received it
         data: ["total": 4999, "currency": "NOK"], // optional — see JSONValue below, max 56 KiB as JSON
-        emoji: "🛒",                             // optional — shown next to the event, max 10 chars
+        emoji: "🛒",                             // optional — shown next to the event, max 32 chars
         userId: "user_42"                       // optional — who did it, max 128 chars; more under The end user
     )
 )
@@ -97,7 +98,7 @@ is not made when its wait would not fit. That holds for a transport you pass in
 too.
 
 Surrounding whitespace in `apiKey` is trimmed. A key that is then empty or
-holds a control character, or a `baseURL` that is not https (plain http is
+holds anything but printable ASCII, or a `baseURL` that is not https (plain http is
 allowed for `localhost`, `127.0.0.1` and `::1`), is a configuration error:
 `validateConfiguration()` reports it, and every `send` fails locally without
 making a request.
@@ -130,6 +131,10 @@ protocols, so a payload still reads like the JSON it becomes:
 data: ["total": 4999, "currency": "NOK", "gift": false, "tags": ["new", "eu"]]
 ```
 
+JSON has no `NaN` or infinity: an event with one in `data` is refused before it
+is sent. Send an integer above 2^53 as a string: the server reads JSON numbers as
+doubles and would round it.
+
 ## The end user
 
 An event can say who acted and where they are:
@@ -137,14 +142,14 @@ An event can say who acted and where they are:
 ```swift
 logduck.userId = "user_42"    // at sign-in; nil at sign-out
 
-try? await logduck.send(LogDuckEvent(type: "order.placed", subject: "order_9127"))
+_ = try? await logduck.send(LogDuckEvent(type: "order.placed", subject: "order_9127"))
 ```
 
 **`userId`** is your own id for the person who acted; `subject` is what it happened to. Use an opaque id, not an email address. The client's `userId`, also an option, applies to every event that sets none of its own. An event's own `userId` wins, and an empty one sends no user id. On a server that handles several users, leave the default unset and set it on each event. It is separate from `LogDuckUsage`'s `identify`.
 
 **Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
 
-- `userIp`: the user's address, for example from `X-Forwarded-For`. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
+- `userIp`: the user's address, for example the first address in `X-Forwarded-For`, without a port. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
 - `userCountry` (two-letter code), with `userRegion` and `userCity` by name. Add the region when the city's name is not unique in its country.
 - `userLatitude` and `userLongitude`, together. They are rounded to 2 decimals, about 1 km, before they are sent.
 
@@ -194,7 +199,8 @@ do {
 ```
 
 `LogDuckError` carries `message`, `status`, `code` (the server's `error.code`),
-`body` and `retryAfter`. `message` is the server's own when it sent one.
+`body` and `retryAfter`. `message` is the server's own when it sent one, except on
+a 429, where it says how long to wait.
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -289,16 +295,19 @@ On iOS, iPadOS, Mac Catalyst, tvOS and visionOS the lifecycle is recorded for
 you: `app.install` the first time the app ever runs, `app.open` once per launch,
 and `app.background` / `app.foreground` as the app leaves and returns. On macOS,
 watchOS and Linux call `open()`, `foreground()` and `background()` yourself.
+`app.install` means the first time this SDK runs, so an update that adds it counts
+your existing users too.
 
 | Method | |
 |---|---|
 | `screen(_:previous:)` | A `screen.view`. `previous` defaults to the screen named by the last call |
 | `dimensions:`, `setDimensions(_:)` | Up to ten lowercase keys describing the screen — `section`, `variant` — never an identifier (keys like `email` or `user_id` are refused) |
 | `consent(true)` | The user agreed to be recognised across launches: a random install ID is minted, kept in `UserDefaults` and sent with every later hit. `consent(false)` deletes it. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
-| `userId:` | Your own ID for the signed-in user, when you know it at launch. Links every hit to them, `app.open` included, and marks it logged in. Stores nothing on the device |
+| `userId:` | Your own ID for the signed-in user, when you know it at launch. Links every hit to them, `app.open` included, and marks it logged in. Never written to the device |
 | `identify(_:)` | The same for a sign-in that happens later |
 | `clearIdentity()` | Forgets the user ID, at sign-out |
 | `flush()`, `stop()` | Send now; stop recording and send what is queued |
+| `await flushAndWait()` | Send now and wait for it, before a command-line program exits |
 
 Each hit carries the screen, a random session ID (a new one after 30 minutes in
 the background), your bundle identifier, the platform (`ios`, `ipados`, `macos`,
@@ -306,18 +315,21 @@ the background), your bundle identifier, the platform (`ios`, `ipados`, `macos`,
 as `macos`), the app and OS versions and the SDK version. The server adds a country and a city from the address, and discards
 the address.
 
-Until `consent(true)`, nothing identifying is stored on the device. The SDK
-keeps one flag recording that the app has been installed, and unsent hits in
-the caches directory. Those hits hold the install ID and user ID until they are
-sent; `consent(false)` strips the install ID from them, though a request
-already in flight cannot be recalled.
+Until `consent(true)`, nothing that identifies the device or the user is stored.
+The SDK keeps one flag recording that the app has been installed, and unsent hits,
+with their session ID, in the caches directory. The user ID is never written
+there, so a hit sent by a later launch has none. A waiting hit keeps its install
+ID; `consent(false)` strips it, though a request already in flight cannot be
+recalled.
 
 Hits are batched: sent a second after the first hit queues, at 50, and at once
 when the app goes to the background — one request, inside a background task
 where UIKit has one, with no timers running until it returns. The queue is
 written to disk before the app is let go. An app launched into the background,
 by a silent push or a background fetch, records no `app.open` and sends nothing
-until it first becomes active; `app.open` then starts a new session.
+until it first becomes active, and `app.open` then starts a new session if 30
+minutes have passed. A hit that waited more than 7 days is recorded with the time
+it arrived.
 
 A request holds at most 50 hits and 64 KiB. A hit that cannot be sent (offline,
 a 5xx, a 429) stays queued, on disk, for the next flush, which waits out any
@@ -329,8 +341,8 @@ rather than silently counted as nothing.
 ### Privacy manifest
 
 The package ships `PrivacyInfo.xcprivacy`, which Xcode merges into your app's
-privacy report. It declares `UserDefaults` access (reason `CA92.1`), no
-tracking, and what `LogDuckUsage` collects for analytics: product interaction,
+privacy report. It declares `UserDefaults` access (reason `CA92.1`), the system
+uptime that times a send (`35F9.1`), no tracking, and what `LogDuckUsage` collects for analytics: product interaction,
 a user ID (`identify`), a device ID (the install ID, after `consent(true)`) and
 coarse location (derived by the server from the address). Your App Store
 privacy label must still cover what you send yourself, such as event `data`.

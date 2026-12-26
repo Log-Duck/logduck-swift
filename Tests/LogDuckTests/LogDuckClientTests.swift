@@ -261,7 +261,7 @@ final class LogDuckClientTests: XCTestCase {
             LogDuckEvent(type: String(repeating: "a", count: 101)),
             LogDuckEvent(type: "ok", subject: String(repeating: "a", count: 501)),
             LogDuckEvent(type: "ok", sessionId: String(repeating: "a", count: 257)),
-            LogDuckEvent(type: "ok", emoji: String(repeating: "a", count: 11)),
+            LogDuckEvent(type: "ok", emoji: String(repeating: "a", count: 33)),
         ]
 
         for event in cases {
@@ -275,14 +275,14 @@ final class LogDuckClientTests: XCTestCase {
     }
 
     /// The server counts UTF-16 code units. A family emoji is one Character but
-    /// eleven code units, so counting Characters let it through to a 400.
+    /// eleven code units, so counting Characters would let three through to a 400.
     func testLengthLimitsCountUTF16CodeUnits() async throws {
         let family = "👨‍👩‍👧‍👦"
         XCTAssertEqual(family.count, 1)
         XCTAssertEqual(family.utf16.count, 11)
 
         let tooLong: [LogDuckEvent] = [
-            LogDuckEvent(type: "ok", emoji: family),
+            LogDuckEvent(type: "ok", emoji: family + family + family),
             LogDuckEvent(type: "ok", message: String(repeating: "😀", count: 251)),
             LogDuckEvent(type: "ok", subject: String(repeating: "é\u{301}", count: 251)),
         ]
@@ -295,7 +295,7 @@ final class LogDuckClientTests: XCTestCase {
 
         let transport = FakeTransport([.ok()])
         let response = try await makeClient(transport).send(
-            LogDuckEvent(type: "ok", message: String(repeating: "😀", count: 250), emoji: "👍🏽")
+            LogDuckEvent(type: "ok", message: String(repeating: "😀", count: 250), emoji: family)
         )
         XCTAssertNotNil(response)
         XCTAssertEqual(transport.callCount, 1)
@@ -611,7 +611,7 @@ extension LogDuckClientTests {
             sessionId: controls(256),
             message: controls(500),
             data: ["x": .string(String(repeating: "a", count: 57_330))],
-            emoji: controls(10)
+            emoji: controls(32)
         )
 
         let error = await sendError(client, event)
@@ -627,5 +627,33 @@ extension LogDuckClientTests {
             XCTAssertEqual(error?.status, status)
             XCTAssertEqual(transport.callCount, 1, "\(status) must not be retried")
         }
+    }
+
+    func testReportsDataItCannotEncodeAsA400() async throws {
+        let client = LogDuckClient(
+            apiKey: "ld_test_key", source: "tests", throwOnError: true,
+            transport: FakeTransport([]), logger: SilentLogger())
+        do {
+            _ = try await client.send(LogDuckEvent(type: "a.b", data: ["n": .double(.nan)]))
+            XCTFail("expected an error")
+        } catch let error as LogDuckError {
+            XCTAssertEqual(error.status, 400)
+        }
+    }
+
+    func testRefusesAKeyThatIsNotPrintableASCII() async throws {
+        let transport = FakeTransport([])
+        let client = LogDuckClient(
+            apiKey: "ld_\u{E6}", source: "tests", transport: transport, logger: SilentLogger())
+        XCTAssertFalse(client.validateConfiguration())
+        let sent = try await client.send(LogDuckEvent(type: "a.b"))
+        XCTAssertNil(sent)
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    func testGivesURLSessionALimitItCanCount() {
+        let day: TimeInterval = 24 * 60 * 60
+        XCTAssertEqual([0.25, 1, 30, 30.5].map(URLSessionTransport.accepted), [1, 1, 30, 31])
+        XCTAssertEqual([0, -1, .infinity, .nan, 1e300].map(URLSessionTransport.accepted), [day, day, day, day, day])
     }
 }

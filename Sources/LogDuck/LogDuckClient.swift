@@ -17,7 +17,7 @@ public protocol LogDuckTransport: Sendable {
 ///
 /// ```swift
 /// let logduck = LogDuckClient(apiKey: "ld_...", source: "ios-app")
-/// try? await logduck.send(LogDuckEvent(type: "user.signup", subject: "user_42"))
+/// _ = try? await logduck.send(LogDuckEvent(type: "user.signup", subject: "user_42"))
 /// ```
 ///
 /// One instance is enough for a process — it holds no per-request state.
@@ -47,8 +47,8 @@ public final class LogDuckClient: Sendable {
     ///
     /// - Parameters:
     ///   - apiKey: Your LogDuck API key; it starts with `ld_`. Surrounding
-    ///     whitespace is trimmed. An empty key, or one with a control
-    ///     character, makes every send fail without a request.
+    ///     whitespace is trimmed. A key that is empty or holds
+    ///     anything but printable ASCII makes every send fail without a request.
     ///   - source: The app or service sending events (max 200), attached to
     ///     every event.
     ///   - userId: The user id for events that set none of their own (max
@@ -111,8 +111,8 @@ public final class LogDuckClient: Sendable {
     /// Never names the key: a message that quoted it would put it in a log.
     static func apiKeyProblem(_ key: String) -> String? {
         if key.isEmpty { return "API key is not configured" }
-        let control = key.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
-        return control ? "API key is invalid" : nil
+        let printable = key.unicodeScalars.allSatisfy { (0x20...0x7E).contains($0.value) }
+        return printable ? nil : "API key is invalid"
     }
 
     /// An absolute http(s) URL with a host. Plain http only for this machine:
@@ -200,8 +200,8 @@ public final class LogDuckClient: Sendable {
         } catch {
             // A non-finite Double is the usual cause: JSON has no NaN.
             return try fail(
-                LogDuckError("Failed to encode event: \(error)"),
-                "event failed: could not encode payload"
+                LogDuckError("Failed to encode event: \(error)", status: 400),
+                "validation failed: could not encode the event: \(error)"
             )
         }
 
@@ -251,7 +251,7 @@ public final class LogDuckClient: Sendable {
         static let subject = 500
         static let sessionId = 256
         static let message = 500
-        static let emoji = 10
+        static let emoji = 32
         static let userId = 128
         static let placeName = 100
         /// Bytes, not code units: the server measures `data` as compact UTF-8
@@ -654,7 +654,7 @@ func sleep(seconds: TimeInterval) async throws {
     try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
 }
 
-private func retryAfterHeader(from response: HTTPURLResponse) -> String? {
+func retryAfterHeader(from response: HTTPURLResponse) -> String? {
     // allHeaderFields is case-sensitive on Linux, where the convenience
     // accessor that handles this does not exist.
     #if canImport(FoundationNetworking)
@@ -679,6 +679,7 @@ public struct URLSessionTransport: LogDuckTransport {
     /// request may take (`timeoutIntervalForResource`). The first alone let a
     /// response that trickled in run far past it.
     public init(timeout: TimeInterval = 30) {
+        let timeout = Self.accepted(timeout)
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
@@ -691,12 +692,24 @@ public struct URLSessionTransport: LogDuckTransport {
         self.session = session
     }
 
+    /// A limit every `URLSession` can count. On Linux it is cut to whole
+    /// seconds, so half a second would be none and infinity a crash. The client
+    /// keeps the exact time itself, so here it only has to be no shorter.
+    static func accepted(_ timeout: TimeInterval) -> TimeInterval {
+        let longest: TimeInterval = 24 * 60 * 60
+        guard timeout > 0 else { return longest }  // Zero means no limit; NaN fails this too.
+        return min(timeout.rounded(.up), longest)
+    }
+
     /// Cancelling the calling task cancels the request.
     public func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        var request = request
+        request.timeoutInterval = Self.accepted(request.timeoutInterval)
+        let prepared = request
         let handle = CancellableTask()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: request) { data, response, error in
+                let task = session.dataTask(with: prepared) { data, response, error in
                     if let error {
                         continuation.resume(throwing: error)
                         return

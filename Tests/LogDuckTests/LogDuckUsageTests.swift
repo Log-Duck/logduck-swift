@@ -65,6 +65,13 @@ final class LogDuckUsageTests: XCTestCase {
 
     override func tearDown() {
         defaults.removePersistentDomain(forName: suiteName)
+        #if os(macOS)
+            // Removing the domain leaves an empty file behind.
+            let preferences = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Preferences/\(suiteName).plist")
+            _ = defaults.synchronize()
+            try? FileManager.default.removeItem(at: preferences)
+        #endif
         try? FileManager.default.removeItem(at: directory)
         super.tearDown()
     }
@@ -212,7 +219,7 @@ final class LogDuckUsageTests: XCTestCase {
         usage.screen("Home")
         usage.background()
         await waitForRequests(transport, 1)
-        await usage.flushAndWait(maxBatches: 0)
+        await usage.flushAndWait(maxBatches: 0, attempts: 1)
 
         // No retry: a background flush makes one network call.
         XCTAssertEqual(transport.callCount, 1)
@@ -354,7 +361,7 @@ final class LogDuckUsageTests: XCTestCase {
         XCTAssertTrue(onDisk.contains("installid"))
 
         usage.consent(false)
-        await usage.flushAndWait(maxBatches: 0)
+        await usage.flushAndWait(maxBatches: 0, attempts: 1)
         XCTAssertFalse(try String(contentsOf: queueFile, encoding: .utf8).contains("installid"))
 
         // A later launch reads the stripped queue from disk.
@@ -660,6 +667,7 @@ extension LogDuckUsageTests {
         await usage.flushAndWait()
         let backgroundSession = try allHits(transport).first?["sessionid"] as? String
 
+        clock.advance(LogDuckUsage.sessionTimeout)
         usage.becameActive()
         usage.becameActive()  // also posted after a pulled-down Control Centre
         await usage.flushAndWait()
@@ -671,6 +679,121 @@ extension LogDuckUsageTests {
             "no app.background for a launch that never was in the foreground, and no app.foreground on activation"
         )
         XCTAssertNotEqual(sent[1]["sessionid"] as? String, backgroundSession, "the visit starts its own session")
+    }
+
+    /// An app with scenes is `.background` in `didFinishLaunching` on every
+    /// launch, and becomes active a moment later.
+    func testAnOrdinaryLaunchThatHadToWaitIsOneSession() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport: transport)
+
+        usage.launchedInBackground()
+        usage.screen("Home")
+        clock.advance(0.2)
+        usage.becameActive()
+        usage.screen("Next")
+        await usage.flushAndWait()
+
+        let sent = try allHits(transport)
+        XCTAssertEqual(
+            sent.map { $0["type"] as? String }, ["screen.view", "app.install", "app.open", "screen.view"])
+        XCTAssertEqual(Set(sent.map { $0["sessionid"] as? String }).count, 1)
+        XCTAssertEqual(sent.last?["previousscreen"] as? String, "Home")
+    }
+
+    func testForegroundWithoutABackgroundRecordsNothing() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport: transport)
+        usage.open()
+        usage.foreground()
+        await usage.flushAndWait()
+        XCTAssertEqual(try allHits(transport).map { $0["type"] as? String }, ["app.install", "app.open"])
+    }
+
+    /// `UserDefaults` posts its notification on the writing thread, before the
+    /// write returns. With the lock held there, this never finished.
+    func testAnObserverOfUserDefaultsMayCallTheTracker() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport: transport)
+        let observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: nil
+        ) { _ in usage.screen("Observed") }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let done = expectation(description: "consent returned")
+        DispatchQueue.global().async {
+            usage.consent(true)
+            usage.consent(false)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertNil(defaults.string(forKey: LogDuckUsage.installIdKey))
+    }
+
+    func testTheUserIdIsSentButNeverWrittenToDisk() async throws {
+        let transport = FakeTransport([.noContent()])
+        let usage = makeUsage(transport: transport)
+        usage.identify("user_42")
+        usage.screen("Home")
+        usage.background()
+        XCTAssertFalse(try String(contentsOf: queueFile, encoding: .utf8).contains("user_42"))
+        await usage.flushAndWait()
+        XCTAssertEqual(try allHits(transport).map { $0["userid"] as? String }, ["user_42", "user_42"])
+    }
+
+    func testStopLeavesTheQueueOnDisk() throws {
+        let usage = makeUsage(transport: SlowTransport(delay: 3, status: 503))
+        usage.screen("Home")
+        usage.stop()
+        XCTAssertEqual(try typesOnDisk(), ["screen.view"])
+    }
+
+    func testARetryGoesWithoutAnInstallIdWithdrawnMeanwhile() async throws {
+        let transport = FakeTransport([.status(503), .noContent()])
+        let usage = makeUsage(transport: transport)
+        usage.consent(true)
+        usage.screen("Home")
+        usage.flush()
+        await waitForRequests(transport, 1)
+        usage.consent(false)
+        await usage.flushAndWait()
+
+        let sent = try allHits(transport)
+        XCTAssertEqual(sent.map { $0["installid"] != nil }, [true, false])
+    }
+
+    func testA503WithRetryAfterIsWaitedOut() async throws {
+        let transport = FakeTransport([.status(503, headers: ["Retry-After": "10"]), .noContent()])
+        let usage = makeUsage(transport: transport)
+        usage.screen("Home")
+        await usage.flushAndWait()
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 1)
+        clock.advance(11)
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 2)
+    }
+
+    func testRecordsNothingOverPlainHTTP() async throws {
+        let transport = FakeTransport([.noContent()])
+        let logger = RecordingLogger()
+        let usage = LogDuckUsage(
+            key: "ld_client_key", dimensions: [:], baseURL: URL(string: "http://api.logduck.com")!,
+            transport: transport, logger: logger, defaults: defaults, queueFile: queueFile,
+            flushInterval: 600, automaticLifecycle: false, now: { Date() })
+        usage.open()
+        usage.screen("Home")
+        await usage.flushAndWait()
+        XCTAssertEqual(transport.callCount, 0)
+        XCTAssertFalse(defaults.bool(forKey: LogDuckUsage.installedKey))
+        XCTAssertTrue(logger.messages.contains { $0.contains("https") })
+    }
+
+    func testTheQueueFileBelongsToAKey() throws {
+        let one = try XCTUnwrap(LogDuckUsage.defaultQueueFile(key: "ld_one"))
+        XCTAssertEqual(one, LogDuckUsage.defaultQueueFile(key: " ld_one\n"))
+        XCTAssertNotEqual(one, LogDuckUsage.defaultQueueFile(key: "ld_two"))
+        XCTAssertFalse(one.path.contains("ld_one"))
     }
 
     func testAForegroundLaunchStillRecordsBackgroundAndForeground() async throws {
